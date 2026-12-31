@@ -1,0 +1,15 @@
+# Optional KSPlayer Bazel integration template (copy to Telegram-iOS/third-party/KSPlayer/BUILD)
+# Place prebuilt KSPlayer.xcframework (from https://github.com/kingslay/KSPlayer releases)
+# alongside FFmpegKit / Libavcodec xcframeworks in this directory, then:
+#   1. Add "//third-party/KSPlayer:KSPlayer" to deps in submodules/TurboVideoEngine/BUILD
+#   2. Add "-DTURBO_ENABLE_KSPLAYER" to copts in submodules/TurboVideoEngine/BUILD
+
+load("@build_bazel_rules_apple//apple:apple.bzl", "apple_static_xcframework_import")
+
+apple_static_xcframework_import(
+    name = "KSPlayer",
+    xcframework_imports = glob([
+        "KSPlayer.xcframework/**",
+    ]),
+    visibility = ["//visibility:public"],
+)

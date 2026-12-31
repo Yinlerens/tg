@@ -1,0 +1,268 @@
+diff --git a/submodules/SettingsUI/BUILD b/submodules/SettingsUI/BUILD
+index 026ef03..ad0b458 100644
+--- a/submodules/SettingsUI/BUILD
++++ b/submodules/SettingsUI/BUILD
+@@ -68,6 +68,7 @@ swift_library(
+         "//submodules/TelegramCallsUI:TelegramCallsUI",
+         "//submodules/TextFormat:TextFormat",
+         "//submodules/MediaPlayer:UniversalMediaPlayer",
++        "//submodules/TurboVideoEngine:TurboVideoEngine",
+         "//submodules/UrlEscaping:UrlEscaping",
+         "//submodules/UrlHandling:UrlHandling",
+         "//submodules/HexColor:HexColor",
+diff --git a/submodules/SettingsUI/Sources/Data and Storage/DataAndStorageSettingsController.swift b/submodules/SettingsUI/Sources/Data and Storage/DataAndStorageSettingsController.swift
+index bcddcc9..1f504fd 100644
+--- a/submodules/SettingsUI/Sources/Data and Storage/DataAndStorageSettingsController.swift	
++++ b/submodules/SettingsUI/Sources/Data and Storage/DataAndStorageSettingsController.swift	
+@@ -15,6 +15,7 @@ import PresentationDataUtils
+ import FaceScanScreen
+ import ChatInputDictation
+ import SpeechToTextSettingsScreen
++import TurboVideoEngine
+ 
+ public enum AutomaticSaveIncomingPeerType {
+     case privateChats
+@@ -26,6 +27,7 @@ private final class DataAndStorageControllerArguments {
+     let openStorageUsage: () -> Void
+     let openNetworkUsage: () -> Void
+     let openProxy: () -> Void
++    let openTurboVideo: () -> Void
+     let openAutomaticDownloadConnectionType: (AutomaticDownloadConnectionType) -> Void
+     let resetAutomaticDownload: () -> Void
+     let openSaveIncoming: (AutomaticSaveIncomingPeerType) -> Void
+@@ -41,6 +43,7 @@ private final class DataAndStorageControllerArguments {
+         openStorageUsage: @escaping () -> Void,
+         openNetworkUsage: @escaping () -> Void,
+         openProxy: @escaping () -> Void,
++        openTurboVideo: @escaping () -> Void,
+         openAutomaticDownloadConnectionType: @escaping (AutomaticDownloadConnectionType) -> Void,
+         resetAutomaticDownload: @escaping () -> Void,
+         openSaveIncoming: @escaping (AutomaticSaveIncomingPeerType) -> Void,
+@@ -55,6 +58,7 @@ private final class DataAndStorageControllerArguments {
+         self.openStorageUsage = openStorageUsage
+         self.openNetworkUsage = openNetworkUsage
+         self.openProxy = openProxy
++        self.openTurboVideo = openTurboVideo
+         self.openAutomaticDownloadConnectionType = openAutomaticDownloadConnectionType
+         self.resetAutomaticDownload = resetAutomaticDownload
+         self.openSaveIncoming = openSaveIncoming
+@@ -126,6 +130,7 @@ private enum DataAndStorageEntry: ItemListNodeEntry {
+     
+     case connectionHeader(PresentationTheme, String)
+     case connectionProxy(PresentationTheme, String, String)
++    case turboVideoSettings(PresentationTheme, String, String)
+     
+     var section: ItemListSectionId {
+         switch self {
+@@ -141,7 +146,7 @@ private enum DataAndStorageEntry: ItemListNodeEntry {
+                 return DataAndStorageSection.other.rawValue
+             case .sensitiveContent, .sensitiveContentInfo:
+                 return DataAndStorageSection.sensitiveContent.rawValue
+-            case .connectionHeader, .connectionProxy:
++            case .connectionHeader, .connectionProxy, .turboVideoSettings:
+                 return DataAndStorageSection.connection.rawValue
+         }
+     }
+@@ -192,6 +197,8 @@ private enum DataAndStorageEntry: ItemListNodeEntry {
+                 return 38
+             case .connectionProxy:
+                 return 39
++            case .turboVideoSettings:
++                return 40
+         }
+     }
+     
+@@ -329,6 +336,12 @@ private enum DataAndStorageEntry: ItemListNodeEntry {
+                 } else {
+                     return false
+                 }
++            case let .turboVideoSettings(lhsTheme, lhsText, lhsValue):
++                if case let .turboVideoSettings(rhsTheme, rhsText, rhsValue) = rhs, lhsTheme === rhsTheme, lhsText == rhsText, lhsValue == rhsValue {
++                    return true
++                } else {
++                    return false
++                }
+         }
+     }
+     
+@@ -426,6 +439,10 @@ private enum DataAndStorageEntry: ItemListNodeEntry {
+                 return ItemListDisclosureItem(presentationData: presentationData, systemStyle: .glass, title: text, label: value, sectionId: self.section, style: .blocks, action: {
+                     arguments.openProxy()
+                 })
++            case let .turboVideoSettings(_, text, value):
++                return ItemListDisclosureItem(presentationData: presentationData, systemStyle: .glass, title: text, label: value, sectionId: self.section, style: .blocks, action: {
++                    arguments.openTurboVideo()
++                })
+         }
+     }
+ }
+@@ -639,6 +656,8 @@ private func dataAndStorageControllerEntries(context: AccountContext, state: Dat
+     }
+     entries.append(.connectionHeader(presentationData.theme, presentationData.strings.ChatSettings_ConnectionType_Title.uppercased()))
+     entries.append(.connectionProxy(presentationData.theme, presentationData.strings.SocksProxySetup_Title, proxyValue))
++    let turboStatus = TurboVideoConfigStore.shared.current.isEnabled ? (TurboVideoConfigStore.shared.isEdgeConfigured ? "VPS+本地" : "本地极速") : "已关闭"
++    entries.append(.turboVideoSettings(presentationData.theme, "Turbo 极速视频", turboStatus))
+         
+     return entries
+ }
+@@ -803,6 +822,8 @@ public func dataAndStorageController(context: AccountContext, focusOnItemTag: Da
+         })
+     }, openProxy: {
+         pushControllerImpl?(proxySettingsController(context: context))
++    }, openTurboVideo: {
++        pushControllerImpl?(turboVideoSettingsController(context: context))
+     }, openAutomaticDownloadConnectionType: { connectionType in
+         pushControllerImpl?(autodownloadMediaConnectionTypeController(context: context, connectionType: connectionType))
+     }, resetAutomaticDownload: {
+diff --git a/submodules/TelegramUI/BUILD b/submodules/TelegramUI/BUILD
+index ed6f440..d5b3558 100644
+--- a/submodules/TelegramUI/BUILD
++++ b/submodules/TelegramUI/BUILD
+@@ -170,6 +170,7 @@ swift_library(
+         "//submodules/SearchBarNode:SearchBarNode",
+         "//submodules/GalleryUI:GalleryUI",
+         "//submodules/TelegramUniversalVideoContent:TelegramUniversalVideoContent",
++        "//submodules/TurboVideoEngine:TurboVideoEngine",
+         "//submodules/WebsiteType:WebsiteType",
+         "//submodules/ScreenCaptureDetection:ScreenCaptureDetection",
+         "//submodules/OpenInExternalAppUI:OpenInExternalAppUI",
+diff --git a/submodules/TelegramUI/Sources/InChatPrefetchManager.swift b/submodules/TelegramUI/Sources/InChatPrefetchManager.swift
+index 280413d..a1f665e 100644
+--- a/submodules/TelegramUI/Sources/InChatPrefetchManager.swift
++++ b/submodules/TelegramUI/Sources/InChatPrefetchManager.swift
+@@ -8,6 +8,7 @@ import PhotoResources
+ import UniversalMediaPlayer
+ import ChatMessageInteractiveMediaNode
+ import TelegramUniversalVideoContent
++import TurboVideoEngine
+ 
+ private final class PrefetchMediaContext {
+     let fetchDisposable = MetaDisposable()
+@@ -68,6 +69,7 @@ final class InChatPrefetchManager {
+         }
+         
+         var validIds = Set<MediaId>()
++        var turboPrefetchCandidates: [(fileReference: FileMediaReference, userLocation: MediaResourceUserLocation)] = []
+         for (message, media) in self.messages {
+             guard let id = media.id else {
+                 continue
+@@ -87,6 +89,12 @@ final class InChatPrefetchManager {
+                 }
+             } else if let telegramFile = media as? TelegramMediaFile {
+                 mediaResource = telegramFile.resource
++                if telegramFile.isVideo && !telegramFile.isInstantVideo && !telegramFile.isAnimated && message.id.peerId.namespace != Namespaces.Peer.SecretChat {
++                    turboPrefetchCandidates.append((
++                        fileReference: FileMediaReference.message(message: MessageReference(message), media: telegramFile),
++                        userLocation: .peer(message.id.peerId)
++                    ))
++                }
+                 // An adaptive (HLS) video plays from its quality files, never from the original: prefetching the original
+                 // (its first seconds, or all of it) only costs data. The bubble preloads the HLS preload quality when it is
+                 // shown.
+@@ -131,6 +139,12 @@ final class InChatPrefetchManager {
+                 }
+             }
+         }
++        if !turboPrefetchCandidates.isEmpty {
++            TurboChannelPrefetcher.shared.scheduleUpcomingVideos(
++                postbox: self.context.account.postbox,
++                candidates: turboPrefetchCandidates
++            )
++        }
+         var removeIds: [MediaId] = []
+         for key in self.contexts.keys {
+             if !validIds.contains(key) {
+diff --git a/submodules/TelegramUniversalVideoContent/BUILD b/submodules/TelegramUniversalVideoContent/BUILD
+index 9018b8d..3c8ba69 100644
+--- a/submodules/TelegramUniversalVideoContent/BUILD
++++ b/submodules/TelegramUniversalVideoContent/BUILD
+@@ -24,6 +24,7 @@ swift_library(
+         "//submodules/AppBundle:AppBundle",
+         "//submodules/Utils/RangeSet:RangeSet",
+         "//submodules/HLSPlayback:HLSPlayback",
++        "//submodules/TurboVideoEngine:TurboVideoEngine",
+     ],
+     visibility = [
+         "//visibility:public",
+diff --git a/submodules/TelegramUniversalVideoContent/Sources/HLSVideoContent.swift b/submodules/TelegramUniversalVideoContent/Sources/HLSVideoContent.swift
+index 6c06089..01831e0 100644
+--- a/submodules/TelegramUniversalVideoContent/Sources/HLSVideoContent.swift
++++ b/submodules/TelegramUniversalVideoContent/Sources/HLSVideoContent.swift
+@@ -11,6 +11,7 @@ import TelegramAudio
+ import AccountContext
+ import PhotoResources
+ import HLSPlayback
++import TurboVideoEngine
+ 
+ public struct HLSCodecConfiguration {
+     public var isHardwareAv1Supported: Bool
+@@ -243,6 +244,23 @@ public final class HLSVideoContent: UniversalVideoContent {
+     }
+     
+     public func makeContentNode(context: AccountContext, postbox: Postbox, audioSession: ManagedAudioSession) -> UniversalVideoContentNode & ASDisplayNode {
++        if let turboNode = TurboVideoRouter.makeContentNodeIfEligible(
++            context: context,
++            postbox: postbox,
++            audioSession: audioSession,
++            userLocation: self.userLocation,
++            fileReference: self.fileReference,
++            loopVideo: self.loopVideo,
++            enableSound: self.enableSound,
++            baseRate: self.baseRate,
++            startTimestamp: self.startTimestamp,
++            onlyFullSizeThumbnail: self.onlyFullSizeThumbnail,
++            useLargeThumbnail: self.useLargeThumbnail,
++            autoFetchFullSizeThumbnail: self.autoFetchFullSizeThumbnail,
++            captureProtected: self.captureProtected
++        ) {
++            return turboNode
++        }
+         guard let qualities = HLSVideoNativeContentNode.qualityFiles(file: self.fileReference, codecConfiguration: self.codecConfiguration) else {
+             // Nothing to play adaptively: play the base file rather than nothing.
+             return NativeVideoContent(id: self.nativeId, userLocation: self.userLocation, fileReference: self.fileReference, streamVideo: .conservative, loopVideo: self.loopVideo, enableSound: self.enableSound, baseRate: self.baseRate, fetchAutomatically: self.fetchAutomatically, onlyFullSizeThumbnail: self.onlyFullSizeThumbnail, useLargeThumbnail: self.useLargeThumbnail, autoFetchFullSizeThumbnail: self.autoFetchFullSizeThumbnail, startTimestamp: self.startTimestamp, continuePlayingWithoutSoundOnLostAudioSession: self.continuePlayingWithoutSoundOnLostAudioSession, placeholderColor: self.placeholderColor, captureProtected: self.captureProtected, storeAfterDownload: self.storeAfterDownload).makeContentNode(context: context, postbox: postbox, audioSession: audioSession)
+diff --git a/submodules/TelegramUniversalVideoContent/Sources/NativeVideoContent.swift b/submodules/TelegramUniversalVideoContent/Sources/NativeVideoContent.swift
+index d3e15e0..fba577b 100644
+--- a/submodules/TelegramUniversalVideoContent/Sources/NativeVideoContent.swift
++++ b/submodules/TelegramUniversalVideoContent/Sources/NativeVideoContent.swift
+@@ -12,6 +12,7 @@ import PhotoResources
+ import UIKitRuntimeUtils
+ import RangeSet
+ import VideoToolbox
++import TurboVideoEngine
+ 
+ private extension CGRect {
+     var center: CGPoint {
+@@ -127,6 +128,33 @@ public final class NativeVideoContent: UniversalVideoContent {
+     }
+     
+     public func makeContentNode(context: AccountContext, postbox: Postbox, audioSession: ManagedAudioSession) -> UniversalVideoContentNode & ASDisplayNode {
++        if let turboNode = TurboVideoRouter.makeContentNodeIfEligible(
++            context: context,
++            postbox: postbox,
++            audioSession: audioSession,
++            userLocation: self.userLocation,
++            fileReference: self.fileReference,
++            previewSourceFileReference: self.previewSourceFileReference,
++            imageReference: self.imageReference,
++            loopVideo: self.loopVideo,
++            enableSound: self.enableSound,
++            soundMuted: self.soundMuted,
++            beginWithAmbientSound: self.beginWithAmbientSound,
++            mixWithOthers: self.mixWithOthers,
++            baseRate: self.baseRate,
++            startTimestamp: self.startTimestamp,
++            onlyFullSizeThumbnail: self.onlyFullSizeThumbnail,
++            useLargeThumbnail: self.useLargeThumbnail,
++            autoFetchFullSizeThumbnail: self.autoFetchFullSizeThumbnail,
++            captureProtected: self.captureProtected,
++            isAudioVideoMessage: self.isAudioVideoMessage,
++            limitedFileRange: self.limitedFileRange,
++            tempFilePath: self.tempFilePath,
++            displayImage: self.displayImage,
++            hasSentFramesToDisplay: self.hasSentFramesToDisplay
++        ) {
++            return turboNode
++        }
+         return NativeVideoContentNode(context: context, postbox: postbox, audioSessionManager: audioSession, userLocation: self.userLocation, fileReference: self.fileReference, previewSourceFileReference: self.previewSourceFileReference, limitedFileRange: self.limitedFileRange, imageReference: self.imageReference, streamVideo: self.streamVideo, loopVideo: self.loopVideo, enableSound: self.enableSound, soundMuted: self.soundMuted, beginWithAmbientSound: self.beginWithAmbientSound, mixWithOthers: self.mixWithOthers, baseRate: self.baseRate, fetchAutomatically: self.fetchAutomatically, onlyFullSizeThumbnail: self.onlyFullSizeThumbnail, useLargeThumbnail: self.useLargeThumbnail, autoFetchFullSizeThumbnail: self.autoFetchFullSizeThumbnail, startTimestamp: self.startTimestamp, endTimestamp: self.endTimestamp, continuePlayingWithoutSoundOnLostAudioSession: self.continuePlayingWithoutSoundOnLostAudioSession, placeholderColor: self.placeholderColor, tempFilePath: self.tempFilePath, isAudioVideoMessage: self.isAudioVideoMessage, captureProtected: self.captureProtected, hintDimensions: self.hintDimensions, storeAfterDownload: self.storeAfterDownload, displayImage: self.displayImage, hasSentFramesToDisplay: self.hasSentFramesToDisplay)
+     }
+     

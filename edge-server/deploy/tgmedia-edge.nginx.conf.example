@@ -1,0 +1,39 @@
+upstream tgmedia_edge_backend {
+    server 127.0.0.1:18990;
+    keepalive 32;
+}
+
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name your-edge-domain.example.com;
+    server_tokens off;
+
+    ssl_certificate     /etc/nginx/ssl/tgmedia.crt;
+    ssl_certificate_key /etc/nginx/ssl/tgmedia.key;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+
+    client_max_body_size 4m;
+
+    add_header X-Robots-Tag "noindex, nofollow, noarchive" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "no-referrer" always;
+
+    location / {
+        proxy_pass http://tgmedia_edge_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        # Critical for zero-stall Range video streaming:
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 300s;
+        proxy_send_timeout 300s;
+        tcp_nodelay on;
+    }
+}

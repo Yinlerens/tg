@@ -1,0 +1,18 @@
+# Local upstream reference checkout (never commit)
+upstream-ref/
+Telegram-iOS/
+
+# Secrets, sessions & local configs
+**/config.json
+**/session.json
+*.session
+*.key
+*.crt
+*.pem
+.env
+
+# Build artifacts & OS noise
+edge-server/tgmedia-edge
+*.xcframework
+.DS_Store
+Thumbs.db

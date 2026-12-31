@@ -1,0 +1,189 @@
+import Foundation
+import UIKit
+import AsyncDisplayKit
+import Display
+
+public enum TurboDataRoute: String {
+    case l1RAM = "L1-RAM"
+    case l2Disk = "L2-SSD"
+    case koreaVPS = "KR-VPS"
+    case localMTProto = "LOCAL-MT"
+    case secretDirect = "SECRET-LOCAL"
+}
+
+public struct TurboTelemetrySnapshot {
+    public var engineName: String = "AVPlayer-HW"
+    public var activeRoute: TurboDataRoute = .l2Disk
+    public var ttffMs: Int = 0
+    public var lastSeekMs: Int = 0
+    public var rebufferCount: Int = 0
+    public var bufferedAheadSeconds: Double = 0.0
+    public var cachedPercent: Double = 0.0
+    public var throughputMBps: Double = 0.0
+    public var videoBitrateMbps: Double = 0.0
+    public var actualFPS: Double = 0.0
+    public var droppedFrames: Int = 0
+    public var fastStartStatus: String = "checking"
+    public var thermalLabel: String = "Nominal"
+
+    public init() {}
+}
+
+public final class TurboTelemetryTracker {
+    private let lock = NSLock()
+    private var snapshot = TurboTelemetrySnapshot()
+    private let openTime: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
+    private var recordedFirstFrame = false
+    private var seekStartTime: CFAbsoluteTime?
+    private var ewmaBytesPerSecond: Double = 0.0
+
+    public init(engineName: String, fileSize: Int64, duration: Double) {
+        self.snapshot.engineName = engineName
+        if duration > 0.1 && fileSize > 0 {
+            self.snapshot.videoBitrateMbps = (Double(fileSize) * 8.0 / duration) / 1_000_000.0
+        }
+    }
+
+    public func markFirstFrameDisplayed() {
+        self.lock.lock()
+        defer { self.lock.unlock() }
+        if !self.recordedFirstFrame {
+            self.recordedFirstFrame = true
+            self.snapshot.ttffMs = Int((CFAbsoluteTimeGetCurrent() - self.openTime) * 1000.0)
+        }
+    }
+
+    public func markSeekStarted() {
+        self.lock.lock()
+        self.seekStartTime = CFAbsoluteTimeGetCurrent()
+        self.lock.unlock()
+    }
+
+    public func markSeekCompleted() {
+        self.lock.lock()
+        defer { self.lock.unlock() }
+        if let start = self.seekStartTime {
+            self.snapshot.lastSeekMs = Int((CFAbsoluteTimeGetCurrent() - start) * 1000.0)
+            self.seekStartTime = nil
+        }
+    }
+
+    public func recordRebuffer() {
+        self.lock.lock()
+        self.snapshot.rebufferCount += 1
+        self.lock.unlock()
+    }
+
+    public func recordChunkTransfer(bytes: Int, elapsedSeconds: TimeInterval, route: TurboDataRoute) {
+        self.lock.lock()
+        defer { self.lock.unlock() }
+        self.snapshot.activeRoute = route
+        guard bytes > 0 && elapsedSeconds > 0.0005 else { return }
+        let sample = Double(bytes) / elapsedSeconds
+        if self.ewmaBytesPerSecond <= 0.0 {
+            self.ewmaBytesPerSecond = sample
+        } else {
+            self.ewmaBytesPerSecond = self.ewmaBytesPerSecond * 0.72 + sample * 0.28
+        }
+        self.snapshot.throughputMBps = self.ewmaBytesPerSecond / (1024.0 * 1024.0)
+    }
+
+    public func updatePlaybackMetrics(
+        bufferedAhead: Double,
+        cachedPercent: Double,
+        fps: Double,
+        droppedFrames: Int,
+        fastStartStatus: String? = nil,
+        route: TurboDataRoute? = nil
+    ) {
+        self.lock.lock()
+        defer { self.lock.unlock() }
+        self.snapshot.bufferedAheadSeconds = bufferedAhead
+        self.snapshot.cachedPercent = cachedPercent
+        self.snapshot.actualFPS = fps
+        self.snapshot.droppedFrames = droppedFrames
+        if let fs = fastStartStatus {
+            self.snapshot.fastStartStatus = fs
+        }
+        if let r = route {
+            self.snapshot.activeRoute = r
+        }
+        self.snapshot.thermalLabel = Self.thermalString(ProcessInfo.processInfo.thermalState)
+    }
+
+    public var currentThroughputBytesPerSec: Double {
+        self.lock.lock()
+        defer { self.lock.unlock() }
+        return self.ewmaBytesPerSecond
+    }
+
+    public func currentSnapshot() -> TurboTelemetrySnapshot {
+        self.lock.lock()
+        defer { self.lock.unlock() }
+        return self.snapshot
+    }
+
+    private static func thermalString(_ state: ProcessInfo.ThermalState) -> String {
+        switch state {
+        case .nominal: return "OK"
+        case .fair: return "Warm"
+        case .serious: return "Hot"
+        case .critical: return "Throttle"
+        @unknown default: return "?"
+        }
+    }
+}
+
+/// Compact non-interactive diagnostic HUD displayed in the top-left of fullscreen videos when enabled.
+public final class TurboDebugHUDNode: ASDisplayNode {
+    private let textNode = ASTextNode()
+
+    public override init() {
+        super.init()
+        self.isUserInteractionEnabled = false
+        self.backgroundColor = UIColor(white: 0.0, alpha: 0.58)
+        self.cornerRadius = 8.0
+        self.clipsToBounds = true
+        self.textNode.maximumNumberOfLines = 4
+        self.addSubnode(self.textNode)
+    }
+
+    public func update(snapshot: TurboTelemetrySnapshot, containerSize: CGSize) {
+        let line1 = String(
+            format: "TURBO [%@] %@ | TTFF %dms | Seek %dms",
+            snapshot.engineName,
+            snapshot.activeRoute.rawValue,
+            snapshot.ttffMs,
+            snapshot.lastSeekMs
+        )
+        let line2 = String(
+            format: "Buf %.1fs | Cache %.0f%% | %.2f MB/s (vid %.1fM)",
+            snapshot.bufferedAheadSeconds,
+            snapshot.cachedPercent,
+            snapshot.throughputMBps,
+            snapshot.videoBitrateMbps
+        )
+        let line3 = String(
+            format: "Rebuf %d | FPS %.0f (drop %d) | %@ | T:%@",
+            snapshot.rebufferCount,
+            snapshot.actualFPS,
+            snapshot.droppedFrames,
+            snapshot.fastStartStatus,
+            snapshot.thermalLabel
+        )
+        let text = "\(line1)\n\(line2)\n\(line3)"
+        let font = UIFont.monospacedSystemFont(ofSize: 10.0, weight: .medium)
+        self.textNode.attributedText = NSAttributedString(
+            string: text,
+            attributes: [
+                .font: font,
+                .foregroundColor: UIColor(red: 0.72, green: 0.98, blue: 0.78, alpha: 1.0),
+            ]
+        )
+        let maxW = max(180.0, min(containerSize.width - 24.0, 340.0))
+        let measured = self.textNode.measure(CGSize(width: maxW - 14.0, height: 80.0))
+        let boxSize = CGSize(width: measured.width + 14.0, height: measured.height + 10.0)
+        self.frame = CGRect(x: 12.0, y: 54.0, width: boxSize.width, height: boxSize.height)
+        self.textNode.frame = CGRect(x: 7.0, y: 5.0, width: measured.width, height: measured.height)
+    }
+}
