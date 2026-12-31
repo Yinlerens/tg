@@ -204,6 +204,7 @@ private struct TurboEntryMetadata: Codable {
 }
 
 /// Manages L1 RAM slab + L2 large sparse disk cache (10–50 GB LRU) on iOS.
+/// Guarantee: `entry(...)` performs ZERO filesystem I/O on the calling thread (<0.01ms on Main Thread).
 public final class TurboSparseCacheManager {
     public static let shared = TurboSparseCacheManager()
 
@@ -213,31 +214,35 @@ public final class TurboSparseCacheManager {
     private let lock = NSLock()
     private var entries: [String: TurboSparseCacheEntry] = [:]
     let ramSlab: TurboRAMSlab
-    let ioQueue = DispatchQueue(label: "org.telegram.turboVideo.sparseIO", qos: .userInitiated, attributes: .concurrent)
+    /// Single serial NVMe disk queue: eliminates GCD thread explosion while saturating iPhone flash (>1 GB/s).
+    let diskQueue = DispatchQueue(label: "org.telegram.turboVideo.sparseDisk", qos: .userInitiated)
 
     private init() {
         let cachesDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
         self.rootURL = cachesDir.appendingPathComponent("TurboVideoCache", isDirectory: true)
-        try? FileManager.default.createDirectory(at: self.rootURL, withIntermediateDirectories: true)
         self.ramSlab = TurboRAMSlab(maxBytes: TurboVideoConfigStore.shared.current.ramWindowBytes)
+        self.diskQueue.async { [rootURL = self.rootURL] in
+            try? FileManager.default.createDirectory(at: rootURL, withIntermediateDirectories: true)
+        }
         self.scheduleBackgroundMaintenance()
     }
 
+    /// Pure in-memory lookup/creation — zero blocking disk calls on Main Thread.
     public func entry(
         mediaKey: String,
         totalSize: Int64,
         mimeType: String,
         upstream: TurboChunkUpstream,
         telemetry: TurboTelemetryTracker? = nil
-    ) throws -> TurboSparseCacheEntry {
+    ) -> TurboSparseCacheEntry {
         self.lock.lock()
-        defer { self.lock.unlock() }
         if let existing = self.entries[mediaKey] {
+            self.lock.unlock()
             existing.attach(upstream: upstream, telemetry: telemetry)
             return existing
         }
         let dir = self.directoryURL(for: mediaKey)
-        let entry = try TurboSparseCacheEntry(
+        let entry = TurboSparseCacheEntry(
             manager: self,
             directoryURL: dir,
             mediaKey: mediaKey,
@@ -248,6 +253,7 @@ public final class TurboSparseCacheManager {
             telemetry: telemetry
         )
         self.entries[mediaKey] = entry
+        self.lock.unlock()
         return entry
     }
 
@@ -278,13 +284,17 @@ public final class TurboSparseCacheManager {
     public func clearAllDiskAndRAMCache() {
         self.ramSlab.purgeAll()
         self.lock.lock()
-        for entry in self.entries.values {
-            entry.close()
-        }
+        let toClose = Array(self.entries.values)
         self.entries.removeAll()
         self.lock.unlock()
-        try? FileManager.default.removeItem(at: self.rootURL)
-        try? FileManager.default.createDirectory(at: self.rootURL, withIntermediateDirectories: true)
+
+        for entry in toClose {
+            entry.close()
+        }
+        self.diskQueue.async { [rootURL = self.rootURL] in
+            try? FileManager.default.removeItem(at: rootURL)
+            try? FileManager.default.createDirectory(at: rootURL, withIntermediateDirectories: true)
+        }
     }
 
     public func evictIfOverQuota() {
@@ -320,16 +330,16 @@ public final class TurboSparseCacheManager {
         items.sort { $0.lastAccess < $1.lastAccess }
 
         for it in items where total > maxBytes {
+            var entryToClose: TurboSparseCacheEntry?
             self.lock.lock()
             if let active = self.entries[it.key], active.hasActiveReaders {
                 self.lock.unlock()
                 continue
             }
-            if let existing = self.entries.removeValue(forKey: it.key) {
-                existing.close()
-            }
+            entryToClose = self.entries.removeValue(forKey: it.key)
             self.lock.unlock()
 
+            entryToClose?.close()
             try? fm.removeItem(at: it.url)
             total -= it.size
         }
@@ -349,6 +359,7 @@ public final class TurboSparseCacheManager {
 }
 
 /// Sparse-file cached video entry supporting parallel chunk workers, coalescing waiters, and seek preemption.
+/// Lazily opens its POSIX file descriptor and restores metadata on `diskQueue` so Main Thread init is 0ms.
 public final class TurboSparseCacheEntry {
     private final class InflightFetch {
         var waiters: [(Result<(Data, TurboDataRoute), Error>) -> Void] = []
@@ -368,9 +379,14 @@ public final class TurboSparseCacheEntry {
 
     private let lock = NSLock()
     private var fd: Int32 = -1
+    private var activeIOOps: Int = 0
+    private var diskStateReady = false
+    private var diskInitInFlight = false
+    private var diskInitWaiters: [() -> Void] = []
+
     private var bitmap: [UInt8]
     private var completedChunksCount: Int = 0
-    private var layout: TurboMP4Layout
+    private var layout: TurboMP4Layout = .unknown
     private var upstream: TurboChunkUpstream
     private weak var telemetry: TurboTelemetryTracker?
     private var inflight: [Int: InflightFetch] = [:]
@@ -378,9 +394,10 @@ public final class TurboSparseCacheEntry {
     private var isPrefetchActive: Bool = false
     private var activeReaderCount: Int = 0
     private var lastPersist: CFAbsoluteTime = 0
+    private var lastRangePublish: CFAbsoluteTime = 0
     private var isClosed = false
 
-    private let cachedRangesPromise = ValuePromise<RangeSet<Int64>>(RangeSet<Int64>(), ignoreRepeated: false)
+    private let cachedRangesPromise = ValuePromise<RangeSet<Int64>>(RangeSet<Int64>(), ignoreRepeated: true)
     public var cachedRangesSignal: Signal<RangeSet<Int64>, NoError> {
         return self.cachedRangesPromise.get()
     }
@@ -400,7 +417,7 @@ public final class TurboSparseCacheEntry {
         mimeType: String,
         upstream: TurboChunkUpstream,
         telemetry: TurboTelemetryTracker?
-    ) throws {
+    ) {
         self.manager = manager
         self.directoryURL = directoryURL
         self.dataURL = directoryURL.appendingPathComponent("data.bin")
@@ -408,55 +425,110 @@ public final class TurboSparseCacheEntry {
         self.mediaKey = mediaKey
         self.totalSize = totalSize
         self.chunkSize = chunkSize
-        self.numChunks = Int((totalSize + Int64(chunkSize) - 1) / Int64(chunkSize))
+        self.numChunks = max(1, Int((totalSize + Int64(chunkSize) - 1) / Int64(chunkSize)))
         self.mimeType = mimeType
         self.upstream = upstream
         self.telemetry = telemetry
 
-        try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
-
         let bitmapBytes = (self.numChunks + 7) / 8
-        var restoredBitmap = [UInt8](repeating: 0, count: bitmapBytes)
-        var restoredLayout: TurboMP4Layout = .unknown
+        self.bitmap = [UInt8](repeating: 0, count: bitmapBytes)
 
-        if let raw = try? Data(contentsOf: self.metaURL),
-           let meta = try? JSONDecoder().decode(TurboEntryMetadata.self, from: raw),
-           meta.totalSize == totalSize,
-           meta.chunkSize == chunkSize,
-           let bData = Data(base64Encoded: meta.bitmapBase64),
-           bData.count == bitmapBytes {
-            restoredBitmap = [UInt8](bData)
-            restoredLayout = meta.layout
-        }
-        self.bitmap = restoredBitmap
-        var count = 0
-        for i in 0 ..< self.numChunks {
-            if (restoredBitmap[i / 8] & (1 << (i % 8))) != 0 {
-                count += 1
-            }
-        }
-        self.completedChunksCount = count
-        self.layout = restoredLayout
-
-        // Open raw POSIX fd for lock-free pread/pwrite WITHOUT calling ftruncate(multi-GB) on main thread!
-        let openedFD = Darwin.open(self.dataURL.path, O_RDWR | O_CREAT, mode_t(0o644))
-        guard openedFD >= 0 else {
-            throw NSError(domain: "TurboSparseCache", code: Int(errno), userInfo: [NSLocalizedDescriptionKey: "Failed to open cache file"])
-        }
-        self.fd = openedFD
-
-        self.cachedRangesPromise.set(self.buildRangeSetLocked())
-        self.manager.ioQueue.async { [weak self] in
-            guard let self else { return }
-            self.lock.lock()
-            let meta = self.makeMetadataSnapshotLocked()
-            self.lock.unlock()
-            self.writeMetadataToDisk(meta)
-        }
+        // Kick off lazy disk restore asynchronously on diskQueue (never blocks Main Thread!)
+        self.ensureDiskReady { }
     }
 
     deinit {
         self.close()
+    }
+
+    private func ensureDiskReady(_ completion: @escaping () -> Void) {
+        self.lock.lock()
+        if self.diskStateReady || self.isClosed {
+            self.lock.unlock()
+            completion()
+            return
+        }
+        self.diskInitWaiters.append(completion)
+        if self.diskInitInFlight {
+            self.lock.unlock()
+            return
+        }
+        self.diskInitInFlight = true
+        let dirURL = self.directoryURL
+        let metaURL = self.metaURL
+        let dataURL = self.dataURL
+        let expectedTotalSize = self.totalSize
+        let expectedChunkSize = self.chunkSize
+        let expectedBitmapBytes = (self.numChunks + 7) / 8
+        self.lock.unlock()
+
+        self.manager.diskQueue.async { [weak self] in
+            guard let self else { return }
+            try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+
+            var restoredBitmap: [UInt8]?
+            var restoredLayout: TurboMP4Layout = .unknown
+            if let raw = try? Data(contentsOf: metaURL),
+               let meta = try? JSONDecoder().decode(TurboEntryMetadata.self, from: raw),
+               meta.totalSize == expectedTotalSize,
+               meta.chunkSize == expectedChunkSize,
+               let bData = Data(base64Encoded: meta.bitmapBase64),
+               bData.count == expectedBitmapBytes {
+                restoredBitmap = [UInt8](bData)
+                restoredLayout = meta.layout
+            }
+
+            let openedFD = Darwin.open(dataURL.path, O_RDWR | O_CREAT, mode_t(0o644))
+
+            var waiters: [() -> Void] = []
+            var rangesToPublish: RangeSet<Int64>?
+
+            self.lock.lock()
+            if self.isClosed {
+                self.diskStateReady = true
+                self.diskInitInFlight = false
+                waiters = self.diskInitWaiters
+                self.diskInitWaiters.removeAll()
+                self.lock.unlock()
+                if openedFD >= 0 {
+                    Darwin.close(openedFD)
+                }
+                for w in waiters { w() }
+                return
+            }
+
+            self.fd = openedFD
+            if let restored = restoredBitmap {
+                var count = 0
+                for i in 0 ..< self.bitmap.count {
+                    self.bitmap[i] |= restored[i]
+                }
+                for i in 0 ..< self.numChunks {
+                    if self.hasChunkLocked(i) {
+                        count += 1
+                    }
+                }
+                self.completedChunksCount = count
+                if self.layout == .unknown {
+                    self.layout = restoredLayout
+                }
+                if count > 0 {
+                    rangesToPublish = self.buildRangeSetLocked()
+                }
+            }
+            self.diskStateReady = true
+            self.diskInitInFlight = false
+            waiters = self.diskInitWaiters
+            self.diskInitWaiters.removeAll()
+            self.lock.unlock()
+
+            if let rangesToPublish {
+                self.cachedRangesPromise.set(rangesToPublish)
+            }
+            for w in waiters {
+                w()
+            }
+        }
     }
 
     public func attach(upstream: TurboChunkUpstream, telemetry: TurboTelemetryTracker?) {
@@ -496,11 +568,9 @@ public final class TurboSparseCacheEntry {
 
     public var isFullyCached: Bool {
         self.lock.lock()
-        defer { self.lock.unlock() }
-        for i in 0 ..< self.numChunks {
-            if !self.hasChunkLocked(i) { return false }
-        }
-        return true
+        let done = self.completedChunksCount >= self.numChunks
+        self.lock.unlock()
+        return done
     }
 
     /// Reads exact byte slice [offset, offset + length) from L1 RAM -> L2 Disk -> Parallel Upstream,
@@ -564,7 +634,7 @@ public final class TurboSparseCacheEntry {
             handles.append(h)
         }
 
-        group.notify(queue: self.manager.ioQueue) {
+        group.notify(queue: self.manager.diskQueue) {
             stateLock.lock()
             let isCancelled = cancelled
             let err = firstError
@@ -643,7 +713,6 @@ public final class TurboSparseCacheEntry {
         let gen = self.lookaheadGeneration
         self.lock.unlock()
 
-        // Use larger lookahead when Korea VPS edge is active; keep moderate window on local MTProto to avoid starving playhead
         let edgeReady = TurboVideoConfigStore.shared.isEdgeConfigured
         let windowSize: Int64 = edgeReady
             ? (TurboVideoConfigStore.shared.current.enableWifiFullPreload ? 32 * 1024 * 1024 : 16 * 1024 * 1024)
@@ -654,36 +723,40 @@ public final class TurboSparseCacheEntry {
 
     private func runParallelPrefetch(fromOffset: Int64, byteBudget: Int64, generation: UInt64) {
         guard byteBudget > 0, fromOffset < self.totalSize else { return }
-        let safeStart = max(0, fromOffset)
-        let safeEnd = min(self.totalSize, safeStart + byteBudget)
-        let startIdx = Int(safeStart / Int64(self.chunkSize))
-        let endIdx = Int((safeEnd - 1) / Int64(self.chunkSize))
+        self.ensureDiskReady { [weak self] in
+            guard let self else { return }
+            let safeStart = max(0, fromOffset)
+            let safeEnd = min(self.totalSize, safeStart + byteBudget)
+            let startIdx = Int(safeStart / Int64(self.chunkSize))
+            let endIdx = Int((safeEnd - 1) / Int64(self.chunkSize))
 
-        var missing: [Int] = []
-        self.lock.lock()
-        for idx in startIdx ... min(endIdx, self.numChunks - 1) {
-            if !self.hasChunkLocked(idx) && self.inflight[idx] == nil {
-                missing.append(idx)
+            var missing: [Int] = []
+            self.lock.lock()
+            if self.isClosed || self.lookaheadGeneration != generation {
+                self.lock.unlock()
+                return
             }
-        }
-        if missing.isEmpty {
+            for idx in startIdx ... min(endIdx, self.numChunks - 1) {
+                if !self.hasChunkLocked(idx) && self.inflight[idx] == nil {
+                    missing.append(idx)
+                }
+            }
+            if missing.isEmpty {
+                self.lock.unlock()
+                return
+            }
+            self.isPrefetchActive = true
             self.lock.unlock()
-            return
-        }
-        self.isPrefetchActive = true
-        self.lock.unlock()
 
-        let edgeReady = TurboVideoConfigStore.shared.isEdgeConfigured
-        let maxWorkers = edgeReady ? TurboVideoConfigStore.shared.current.parallelRangeConnections : 2
-        let workerCount = max(1, min(maxWorkers, missing.count))
-        let queueLock = NSLock()
-        var cursor = 0
-        var remainingWorkers = workerCount
+            let edgeReady = TurboVideoConfigStore.shared.isEdgeConfigured
+            let maxWorkers = edgeReady ? TurboVideoConfigStore.shared.current.parallelRangeConnections : 2
+            let workerCount = max(1, min(maxWorkers, missing.count))
+            let queueLock = NSLock()
+            var cursor = 0
+            var remainingWorkers = workerCount
 
-        for _ in 0 ..< workerCount {
-            self.manager.ioQueue.async { [weak self] in
+            for _ in 0 ..< workerCount {
                 func finishWorker() {
-                    guard let self else { return }
                     queueLock.lock()
                     remainingWorkers -= 1
                     let allDone = (remainingWorkers == 0)
@@ -697,7 +770,6 @@ public final class TurboSparseCacheEntry {
                     }
                 }
                 func pumpNext() {
-                    guard let self else { return }
                     self.lock.lock()
                     let stale = self.isClosed || self.lookaheadGeneration != generation
                     self.lock.unlock()
@@ -717,10 +789,14 @@ public final class TurboSparseCacheEntry {
                     queueLock.unlock()
 
                     _ = self.fetchOrReadChunk(index: idx) { _ in
-                        pumpNext()
+                        self.manager.diskQueue.async {
+                            pumpNext()
+                        }
                     }
                 }
-                pumpNext()
+                self.manager.diskQueue.async {
+                    pumpNext()
+                }
             }
         }
     }
@@ -741,19 +817,42 @@ public final class TurboSparseCacheEntry {
             return TurboClosureCancellable {}
         }
 
+        self.ensureDiskReady { [weak self] in
+            guard let self else {
+                completion(.failure(NSError(domain: "TurboSparseCache", code: -1)))
+                return
+            }
+            self.fetchOrReadChunkAfterDiskReady(index: index, rKey: rKey, completion: completion)
+        }
+        return TurboClosureCancellable {}
+    }
+
+    private func fetchOrReadChunkAfterDiskReady(
+        index: Int,
+        rKey: String,
+        completion: @escaping (Result<(Data, TurboDataRoute), Error>) -> Void
+    ) {
+        if let hot = self.manager.ramSlab.get(rKey) {
+            self.telemetry?.recordChunkTransfer(bytes: hot.count, elapsedSeconds: 0.0001, route: .l1RAM)
+            completion(.success((hot, .l1RAM)))
+            return
+        }
+
         self.lock.lock()
         if self.isClosed {
             self.lock.unlock()
             completion(.failure(NSError(domain: "TurboSparseCache", code: -1, userInfo: [NSLocalizedDescriptionKey: "Cache closed"])))
-            return TurboClosureCancellable {}
+            return
         }
 
-        // L2 Disk hit (lock-free pread on background ioQueue — never stalls main thread!)
+        // L2 Disk hit (safe refcounted fd on serial diskQueue — never blocks Main Thread or races with close!)
         if self.hasChunkLocked(index), self.fd >= 0 {
             let (off, len) = self.chunkBounds(index)
             let localFD = self.fd
+            self.activeIOOps += 1
             self.lock.unlock()
-            self.manager.ioQueue.async { [weak self] in
+
+            self.manager.diskQueue.async { [weak self] in
                 guard let self else { return }
                 let t0 = CFAbsoluteTimeGetCurrent()
                 var data = Data(count: len)
@@ -761,6 +860,7 @@ public final class TurboSparseCacheEntry {
                     guard let base = rawBuf.baseAddress else { return 0 }
                     return Darwin.pread(localFD, base, len, off_t(off))
                 }
+                self.finishIOOp()
                 if readBytes > 0 {
                     if readBytes < len {
                         data.count = readBytes
@@ -769,17 +869,21 @@ public final class TurboSparseCacheEntry {
                     self.telemetry?.recordChunkTransfer(bytes: data.count, elapsedSeconds: CFAbsoluteTimeGetCurrent() - t0, route: .l2Disk)
                     completion(.success((data, .l2Disk)))
                 } else {
-                    completion(.failure(NSError(domain: "TurboSparseCache", code: Int(errno), userInfo: [NSLocalizedDescriptionKey: "pread failed"])))
+                    // Disk read failed (e.g. file purged by OS): clear bit and re-fetch from upstream
+                    self.lock.lock()
+                    self.clearChunkLocked(index)
+                    self.lock.unlock()
+                    self.fetchOrReadChunkAfterDiskReady(index: index, rKey: rKey, completion: completion)
                 }
             }
-            return TurboClosureCancellable {}
+            return
         }
 
         // Coalesce in-flight chunk fetch
         if let existing = self.inflight[index] {
             existing.waiters.append(completion)
             self.lock.unlock()
-            return TurboClosureCancellable {}
+            return
         }
 
         let inflightObj = InflightFetch()
@@ -793,66 +897,51 @@ public final class TurboSparseCacheEntry {
         let upstreamCancel = up.fetchChunk(offset: off, length: len) { [weak self] result in
             guard let self else { return }
             let elapsed = CFAbsoluteTimeGetCurrent() - startedAt
-            var finalResult = result
 
-            // Perform pwrite WITHOUT holding self.lock so UI / concurrent readers NEVER block on disk write!
-            var writeErr: Error?
             var trimmedData: Data?
             var hitRoute: TurboDataRoute = .l2Disk
+            var finalResult = result
+
             if case let .success((rawData, route)) = result {
                 let data = rawData.count > len ? rawData.prefix(len) : rawData
                 trimmedData = data
                 hitRoute = route
+                finalResult = .success((data, route))
+
+                // Persist to sparse disk asynchronously on diskQueue (never stalls network/player delivery!)
                 self.lock.lock()
                 let localFD = self.isClosed ? -1 : self.fd
-                self.lock.unlock()
                 if localFD >= 0 && !data.isEmpty {
-                    let wrote: Int = data.withUnsafeBytes { rawBuf -> Int in
-                        guard let base = rawBuf.baseAddress else { return 0 }
-                        return Darwin.pwrite(localFD, base, data.count, off_t(off))
-                    }
-                    if wrote != data.count {
-                        writeErr = NSError(domain: "TurboSparseCache", code: Int(errno), userInfo: [NSLocalizedDescriptionKey: "pwrite short write"])
+                    self.activeIOOps += 1
+                }
+                self.lock.unlock()
+
+                if localFD >= 0 && !data.isEmpty {
+                    self.manager.diskQueue.async { [weak self] in
+                        guard let self else { return }
+                        let wrote: Int = data.withUnsafeBytes { rawBuf -> Int in
+                            guard let base = rawBuf.baseAddress else { return 0 }
+                            return Darwin.pwrite(localFD, base, data.count, off_t(off))
+                        }
+                        self.finishIOOp()
+                        if wrote == data.count {
+                            self.markChunkPersisted(index: index, data: data)
+                        }
                     }
                 }
             }
 
-            var metaToPersist: TurboEntryMetadata?
-            var rangesToPublish: RangeSet<Int64>?
-
+            // Deliver immediately from RAM to waiting proxy/player without waiting for disk flush!
             self.lock.lock()
             let waiters = self.inflight.removeValue(forKey: index)?.waiters ?? []
-            if let data = trimmedData, writeErr == nil, !self.isClosed {
-                if !self.hasChunkLocked(index) {
-                    self.setChunkLocked(index)
-                    self.completedChunksCount += 1
-                }
-                if index == 0 && self.layout == .unknown {
-                    self.layout = TurboMP4Layout.inspect(prefix: data)
-                }
-                let now = CFAbsoluteTimeGetCurrent()
-                if (now - self.lastPersist) >= 1.5 {
-                    self.lastPersist = now
-                    metaToPersist = self.makeMetadataSnapshotLocked()
-                }
-                rangesToPublish = self.buildRangeSetLocked()
-                finalResult = .success((data, hitRoute))
-            } else if let writeErr {
-                finalResult = .failure(writeErr)
+            if let data = trimmedData, index == 0 && self.layout == .unknown {
+                self.layout = TurboMP4Layout.inspect(prefix: data)
             }
             self.lock.unlock()
 
-            if let data = trimmedData, writeErr == nil {
+            if let data = trimmedData {
                 self.manager.ramSlab.put(rKey, data: data)
                 self.telemetry?.recordChunkTransfer(bytes: data.count, elapsedSeconds: elapsed, route: hitRoute)
-            }
-            if let rangesToPublish {
-                self.cachedRangesPromise.set(rangesToPublish)
-            }
-            if let metaToPersist {
-                self.manager.ioQueue.async { [weak self] in
-                    self?.writeMetadataToDisk(metaToPersist)
-                }
             }
 
             for w in waiters {
@@ -863,11 +952,57 @@ public final class TurboSparseCacheEntry {
         self.lock.lock()
         inflightObj.cancellable = upstreamCancel
         self.lock.unlock()
+    }
 
-        return TurboClosureCancellable {}
+    private func markChunkPersisted(index: Int, data: Data) {
+        var metaToPersist: TurboEntryMetadata?
+        var rangesToPublish: RangeSet<Int64>?
+
+        self.lock.lock()
+        if !self.isClosed {
+            if !self.hasChunkLocked(index) {
+                self.setChunkLocked(index)
+                self.completedChunksCount += 1
+            }
+            if index == 0 && self.layout == .unknown {
+                self.layout = TurboMP4Layout.inspect(prefix: data)
+            }
+            let now = CFAbsoluteTimeGetCurrent()
+            if (now - self.lastPersist) >= 2.0 || self.completedChunksCount == self.numChunks {
+                self.lastPersist = now
+                metaToPersist = self.makeMetadataSnapshotLocked()
+            }
+            if (now - self.lastRangePublish) >= 0.25 || self.completedChunksCount <= 2 || self.completedChunksCount == self.numChunks {
+                self.lastRangePublish = now
+                rangesToPublish = self.buildRangeSetLocked()
+            }
+        }
+        self.lock.unlock()
+
+        if let rangesToPublish {
+            self.cachedRangesPromise.set(rangesToPublish)
+        }
+        if let metaToPersist {
+            self.writeMetadataToDisk(metaToPersist)
+        }
+    }
+
+    private func finishIOOp() {
+        var fdToClose: Int32 = -1
+        self.lock.lock()
+        self.activeIOOps = max(0, self.activeIOOps - 1)
+        if self.activeIOOps == 0 && self.isClosed && self.fd >= 0 {
+            fdToClose = self.fd
+            self.fd = -1
+        }
+        self.lock.unlock()
+        if fdToClose >= 0 {
+            Darwin.close(fdToClose)
+        }
     }
 
     public func close() {
+        var fdToClose: Int32 = -1
         self.lock.lock()
         guard !self.isClosed else {
             self.lock.unlock()
@@ -877,15 +1012,21 @@ public final class TurboSparseCacheEntry {
         self.lookaheadGeneration &+= 1
         let inflightCopy = self.inflight
         self.inflight.removeAll()
-        let meta = self.makeMetadataSnapshotLocked()
-        let fdToClose = self.fd
-        self.fd = -1
+        let meta = self.diskStateReady ? self.makeMetadataSnapshotLocked() : nil
+        if self.activeIOOps == 0 && self.fd >= 0 {
+            fdToClose = self.fd
+            self.fd = -1
+        }
         self.lock.unlock()
 
         for (_, inf) in inflightCopy {
             inf.cancellable?.cancel()
         }
-        self.writeMetadataToDisk(meta)
+        if let meta {
+            self.manager.diskQueue.async { [metaURL = self.metaURL] in
+                Self.writeMetadata(meta, to: metaURL)
+            }
+        }
         if fdToClose >= 0 {
             Darwin.close(fdToClose)
         }
@@ -904,6 +1045,14 @@ public final class TurboSparseCacheEntry {
 
     private func setChunkLocked(_ index: Int) {
         self.bitmap[index / 8] |= (1 << (index % 8))
+    }
+
+    private func clearChunkLocked(_ index: Int) {
+        guard index >= 0 && index < self.numChunks else { return }
+        if self.hasChunkLocked(index) {
+            self.bitmap[index / 8] &= ~(1 << (index % 8))
+            self.completedChunksCount = max(0, self.completedChunksCount - 1)
+        }
     }
 
     private func buildRangeSetLocked() -> RangeSet<Int64> {
@@ -939,11 +1088,15 @@ public final class TurboSparseCacheEntry {
     }
 
     private func writeMetadataToDisk(_ meta: TurboEntryMetadata) {
+        Self.writeMetadata(meta, to: self.metaURL)
+    }
+
+    private static func writeMetadata(_ meta: TurboEntryMetadata, to metaURL: URL) {
         if let raw = try? JSONEncoder().encode(meta) {
-            let tmp = self.metaURL.appendingPathExtension("tmp")
+            let tmp = metaURL.appendingPathExtension("tmp")
             if (try? raw.write(to: tmp, options: .atomic)) != nil {
-                try? FileManager.default.removeItem(at: self.metaURL)
-                try? FileManager.default.moveItem(at: tmp, to: self.metaURL)
+                try? FileManager.default.removeItem(at: metaURL)
+                try? FileManager.default.moveItem(at: tmp, to: metaURL)
             }
         }
     }

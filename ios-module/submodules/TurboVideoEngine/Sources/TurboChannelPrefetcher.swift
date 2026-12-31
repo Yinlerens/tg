@@ -118,9 +118,10 @@ public final class TurboChannelPrefetcher {
             )
         }
 
-        // 2. Warm top 2 videos directly into iOS L2 SSD cache (head 6MB, or full <=48MB on Wi-Fi)
-        let headBytes: Int64 = onWiFi ? 8 * 1024 * 1024 : 4 * 1024 * 1024
-        let fullMaxBytes: Int64 = (onWiFi && cfg.enableWifiFullPreload) ? 48 * 1024 * 1024 : 0
+        // 2. Warm top 2 videos directly into iOS L2 SSD cache (conservative when VPS is off)
+        let edgeReady = TurboVideoConfigStore.shared.isEdgeConfigured
+        let headBytes: Int64 = edgeReady ? (onWiFi ? 6 * 1024 * 1024 : 3 * 1024 * 1024) : 2 * 1024 * 1024
+        let fullMaxBytes: Int64 = (edgeReady && onWiFi && cfg.enableWifiFullPreload) ? 32 * 1024 * 1024 : 0
 
         for desc in descriptors.prefix(2) {
             self.lock.lock()
@@ -129,15 +130,14 @@ public final class TurboChannelPrefetcher {
             if blocked { break }
 
             let upstream = TurboHybridUpstream(postbox: postbox, descriptor: desc)
-            if let entry = try? TurboSparseCacheManager.shared.entry(
+            let entry = TurboSparseCacheManager.shared.entry(
                 mediaKey: desc.mediaKey,
                 totalSize: desc.totalSize,
                 mimeType: desc.mimeType,
                 upstream: upstream
-            ) {
-                if !entry.isFullyCached {
-                    entry.smartWarmup(headBytes: headBytes, fullMaxBytes: fullMaxBytes)
-                }
+            )
+            if !entry.isFullyCached {
+                entry.smartWarmup(headBytes: headBytes, fullMaxBytes: fullMaxBytes)
             }
         }
     }

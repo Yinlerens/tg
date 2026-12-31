@@ -338,7 +338,7 @@ public final class TurboHybridUpstream: TurboChunkUpstream {
         guard let url = TurboEdgeHTTPClient.shared.makeStreamURL(descriptor: self.descriptor, baseURL: cfg.edgeServerBaseURL) else {
             return nil
         }
-        return (url, token, max(1.5, cfg.vpsConnectTimeoutSeconds * 4.0))
+        return (url, token, max(8.0, cfg.vpsConnectTimeoutSeconds * 6.0))
     }
 
     public func fetchChunk(

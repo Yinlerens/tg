@@ -1,5 +1,6 @@
 import Foundation
 import UIKit
+import QuartzCore
 import AsyncDisplayKit
 import Display
 
@@ -180,10 +181,18 @@ public final class TurboDebugHUDNode: ASDisplayNode {
                 .foregroundColor: UIColor(red: 0.72, green: 0.98, blue: 0.78, alpha: 1.0),
             ]
         )
-        let maxW = max(180.0, min(containerSize.width - 24.0, 340.0))
-        let measured = self.textNode.measure(CGSize(width: maxW - 14.0, height: 80.0))
+        let logicalW = min(340.0, max(220.0, containerSize.width - 24.0))
+        let measured = self.textNode.measure(CGSize(width: logicalW - 14.0, height: 80.0))
         let boxSize = CGSize(width: measured.width + 14.0, height: measured.height + 10.0)
-        self.frame = CGRect(x: 12.0, y: 54.0, width: boxSize.width, height: boxSize.height)
+        // GalleryVideoDecoration layouts contentNode at 2x pixel dimensions (e.g. 3840x2160pt) and zooms down.
+        // Keep HUD's own backing bounds small (<350pt) and match Gallery's coordinate scale via layer transform.
+        let visualScale = max(1.0, containerSize.width / 390.0)
+        self.bounds = CGRect(origin: .zero, size: boxSize)
         self.textNode.frame = CGRect(x: 7.0, y: 5.0, width: measured.width, height: measured.height)
+        self.transform = CATransform3DMakeScale(visualScale, visualScale, 1.0)
+        self.position = CGPoint(
+            x: (12.0 + boxSize.width * 0.5) * visualScale,
+            y: (54.0 + boxSize.height * 0.5) * visualScale
+        )
     }
 }

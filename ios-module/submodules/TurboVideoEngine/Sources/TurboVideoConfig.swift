@@ -48,6 +48,7 @@ public final class TurboVideoConfigStore {
     private let keychainAccount = "koreaVpsBearerToken"
 
     private var cached: TurboVideoSettings
+    private var cachedToken: String?
     private let promise: ValuePromise<TurboVideoSettings>
 
     public var settingsSignal: Signal<TurboVideoSettings, NoError> {
@@ -81,18 +82,43 @@ public final class TurboVideoConfigStore {
         self.promise.set(next)
     }
 
+    /// Cached in memory after first Keychain read so playback / HUD / router NEVER trigger
+    /// repeated synchronous `securityd` XPC IPC on the main thread.
     public var edgeAuthToken: String {
         get {
-            return self.readKeychainToken() ?? ""
+            self.lock.lock()
+            if let mem = self.cachedToken {
+                self.lock.unlock()
+                return mem
+            }
+            self.lock.unlock()
+
+            let fromKeychain = self.readKeychainToken() ?? ""
+            self.lock.lock()
+            if self.cachedToken == nil {
+                self.cachedToken = fromKeychain
+            }
+            let result = self.cachedToken ?? fromKeychain
+            self.lock.unlock()
+            return result
         }
         set {
-            self.writeKeychainToken(newValue.trimmingCharacters(in: .whitespacesAndNewlines))
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.lock.lock()
+            self.cachedToken = trimmed
+            self.lock.unlock()
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                self?.writeKeychainToken(trimmed)
+            }
         }
     }
 
     public var isEdgeConfigured: Bool {
         let s = self.current
-        return s.isEnabled && s.enableKoreaVPS && !s.edgeServerBaseURL.isEmpty && !self.edgeAuthToken.isEmpty
+        guard s.isEnabled && s.enableKoreaVPS && !s.edgeServerBaseURL.isEmpty else {
+            return false
+        }
+        return !self.edgeAuthToken.isEmpty
     }
 
     // MARK: - Persistence
