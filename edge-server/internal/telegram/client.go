@@ -54,6 +54,7 @@ type Service struct {
 	mu            sync.Mutex
 	client        *telegram.Client
 	api           *tg.Client
+	homeDC        int
 	dcPool        map[int]telegram.CloseInvoker
 	dcConnecting  map[int]*dcConnectCall
 	connected     bool
@@ -157,7 +158,7 @@ func (s *Service) runOnce(ctx context.Context) error {
 			return fmt.Errorf("auth status: %w", err)
 		}
 		if !st.Authorized {
-			s.setState(client, nil, true, false, "", "session not authorized; run 'tgmedia-edge login'")
+			s.setState(client, nil, 0, true, false, "", "session not authorized; run 'tgmedia-edge login'")
 			<-ctx.Done()
 			return ctx.Err()
 		}
@@ -169,18 +170,19 @@ func (s *Service) runOnce(ctx context.Context) error {
 				display = strings.TrimSpace(st.User.FirstName + " " + st.User.LastName)
 			}
 		}
-		s.setState(client, client.API(), true, true, display, "")
-		log.Printf("[telegram] connected and authorized as %s", display)
+		s.setState(client, client.API(), client.Config().ThisDC, true, true, display, "")
+		log.Printf("[telegram] connected and authorized as %s (home DC %d)", display, client.Config().ThisDC)
 		defer s.closeDCPools()
 		<-ctx.Done()
 		return ctx.Err()
 	})
 }
 
-func (s *Service) setState(c *telegram.Client, api *tg.Client, conn, authed bool, display, errMsg string) {
+func (s *Service) setState(c *telegram.Client, api *tg.Client, homeDC int, conn, authed bool, display, errMsg string) {
 	s.mu.Lock()
 	s.client = c
 	s.api = api
+	s.homeDC = homeDC
 	s.connected = conn
 	s.authenticated = authed
 	s.userDisplay = display
@@ -224,6 +226,7 @@ func (s *Service) getDCAPI(ctx context.Context, dcID int) (*tg.Client, error) {
 		s.mu.Unlock()
 		return mainAPI, nil
 	}
+	homeDC := s.homeDC
 	if inv, ok := s.dcPool[dcID]; ok {
 		s.mu.Unlock()
 		return tg.NewClient(inv), nil
@@ -237,6 +240,9 @@ func (s *Service) getDCAPI(ctx context.Context, dcID int) (*tg.Client, error) {
 			if call.err != nil {
 				return nil, call.err
 			}
+			if call.inv == nil {
+				return mainAPI, nil
+			}
 			return tg.NewClient(call.inv), nil
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -249,24 +255,44 @@ func (s *Service) getDCAPI(ctx context.Context, dcID int) (*tg.Client, error) {
 
 	var inv telegram.CloseInvoker
 	var err error
-	for attempt := 0; attempt < 3; attempt++ {
-		connCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		inv, err = client.DC(connCtx, dcID, int64(s.workersPerVideo))
-		cancel()
-		if err == nil {
+	if dcID == homeDC {
+		// Same as Home DC: NEVER call client.DC (which invokes auth.exportAuthorization and fails with DC_ID_INVALID).
+		// Open a dedicated multi-connection pool directly on Home DC instead!
+		inv, err = client.Pool(int64(s.workersPerVideo))
+		if err != nil {
+			log.Printf("[telegram] Home DC %d pool error (%v), falling back to main API", dcID, err)
+			s.mu.Lock()
+			delete(s.dcConnecting, dcID)
+			call.err = nil
+			close(call.done)
+			s.mu.Unlock()
+			return mainAPI, nil
+		}
+	} else {
+		for attempt := 0; attempt < 3; attempt++ {
+			connCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			inv, err = client.DC(connCtx, dcID, int64(s.workersPerVideo))
+			cancel()
+			if err == nil {
+				break
+			}
+			if strings.Contains(err.Error(), "DC_ID_INVALID") {
+				// Defensive fallback in case homeDC wasn't detected yet
+				inv, err = client.Pool(int64(s.workersPerVideo))
+				break
+			}
+			if d, ok := tgerr.AsFloodWait(err); ok && d <= 15*time.Second {
+				log.Printf("[telegram] DC %d auth export FLOOD_WAIT %v, sleeping...", dcID, d)
+				time.Sleep(d + 250*time.Millisecond)
+				continue
+			}
+			if strings.Contains(err.Error(), "AUTH_BYTES_INVALID") {
+				log.Printf("[telegram] DC %d transient AUTH_BYTES_INVALID, retrying (%d/3)...", dcID, attempt+1)
+				time.Sleep(600 * time.Millisecond)
+				continue
+			}
 			break
 		}
-		if d, ok := tgerr.AsFloodWait(err); ok && d <= 15*time.Second {
-			log.Printf("[telegram] DC %d auth export FLOOD_WAIT %v, sleeping...", dcID, d)
-			time.Sleep(d + 250*time.Millisecond)
-			continue
-		}
-		if strings.Contains(err.Error(), "AUTH_BYTES_INVALID") {
-			log.Printf("[telegram] DC %d transient AUTH_BYTES_INVALID, retrying (%d/3)...", dcID, attempt+1)
-			time.Sleep(600 * time.Millisecond)
-			continue
-		}
-		break
 	}
 
 	s.mu.Lock()
