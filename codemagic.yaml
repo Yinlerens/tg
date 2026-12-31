@@ -20,9 +20,8 @@ workflows:
     cache:
       cache_paths:
         - $HOME/telegram-bazel-cache
-        - $HOME/telegram-bazel-bin
     scripts:
-      - name: 1. Validate Environment & Disk Space
+      - name: 1. Validate Environment, Install gperf & Metal Toolchain
         script: |
           set -euo pipefail
           if [ -z "${TG_API_ID:-}" ] || [ -z "${TG_API_HASH:-}" ]; then
@@ -30,10 +29,23 @@ workflows:
             echo "Please add TG_API_ID and TG_API_HASH in Codemagic -> Environment variables (group: telegram_creds)."
             exit 1
           fi
+
           echo "Xcode:"
           xcodebuild -version
           echo "Xcode path: $(xcode-select -p)"
-          echo "Ensuring Xcode Metal Toolchain is installed (required by Xcode 26+/27+)..."
+
+          # third-party/td (TDLib CMake) requires gperf inside Bazel's clean PATH (/bin:/usr/bin:/usr/local/bin)
+          echo "Ensuring gperf is installed and visible in /usr/local/bin/gperf..."
+          if ! command -v gperf >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install gperf
+          fi
+          GPERF_BIN="$(command -v gperf)"
+          sudo mkdir -p /usr/local/bin
+          sudo ln -sf "$GPERF_BIN" /usr/local/bin/gperf
+          /usr/local/bin/gperf --version | head -n 1
+
+          # Xcode 26+/27+ splits MetalToolchain into a downloadable cryptex (plus Telegram TartBuild race workaround)
+          echo "Ensuring Xcode Metal Toolchain is installed and mounted..."
           for try in 1 2 3; do
             if xcrun metal --version >/dev/null 2>&1; then
               break
@@ -41,7 +53,19 @@ workflows:
             echo "Downloading MetalToolchain (attempt ${try}/3)..."
             xcodebuild -downloadComponent MetalToolchain || sleep 15
           done
+          if [ ! -d /Volumes/MetalToolchainCryptex ]; then
+            METAL_DMG="$(ls -t /System/Library/AssetsV2/com_apple_MobileAsset_MetalToolchain/*.asset/AssetData/Restore/*.dmg 2>/dev/null | head -n 1 || true)"
+            if [ -n "$METAL_DMG" ]; then
+              hdiutil attach "$METAL_DMG" -mountpoint /Volumes/MetalToolchainCryptex -nobrowse -quiet || true
+            fi
+          fi
+          METAL_REAL=/Volumes/MetalToolchainCryptex/Metal.xctoolchain/usr/bin/metal
+          if [ -x "$METAL_REAL" ] && ! xcrun metal --version >/dev/null 2>&1; then
+            sudo ln -sf "$METAL_REAL" "$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/bin/metal" || true
+          fi
           xcrun metal --version
+          xcrun -f metallib
+
           echo "Disk space:"
           df -h "$HOME" "$CM_BUILD_DIR"
 
@@ -73,10 +97,11 @@ workflows:
           python3 build-system/Make/QuickJSImportCheck.py "$TG_DIR"
           echo "[OK] Pre-flight checks passed!"
 
-      - name: 4. Configure Build JSON & Fake Codesigning Keychain
+      - name: 4. Configure Build JSON & Import Official Fake Codesigning
         script: |
           set -euo pipefail
           TG_DIR="$HOME/Telegram-iOS"
+          cd "$TG_DIR"
 
           cat > "$CM_BUILD_DIR/tg-build-config.json" <<EOF
           {
@@ -94,40 +119,37 @@ workflows:
           }
           EOF
 
-          # Initialize Codemagic keychain and import Telegram's built-in SelfSigned.p12 (empty password)
-          # so Bazel's codesign step finishes cleanly and outputs a sideloadable IPA.
-          keychain initialize
-          KEYCHAIN_PATH="$(security default-keychain -d user | tr -d ' "')"
-          security import "$TG_DIR/build-system/fake-codesigning/certs/SelfSigned.p12" \
-            -k "$KEYCHAIN_PATH" \
-            -P "" \
-            -A \
-            -T /usr/bin/codesign \
-            -T /usr/bin/security || true
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "" "$KEYCHAIN_PATH" || true
+          # Use Telegram's own official ImportCertificates.py to create temp.keychain and import SelfSigned.p12 + WWDR G3
+          python3 build-system/Make/ImportCertificates.py --path "$TG_DIR/build-system/fake-codesigning/certs"
+
+          # Refresh ExpirationDate (2030-10-28) on dummy profiles into a clean copy directory so codesign never fails on expiry
+          FRESH_CS="$CM_BUILD_DIR/fresh-codesigning"
+          rm -rf "$FRESH_CS"
+          mkdir -p "$FRESH_CS/certs" "$FRESH_CS/profiles"
+          cp -R "$TG_DIR/build-system/fake-codesigning/certs/"* "$FRESH_CS/certs/"
+
+          SIGN_ID="Apple Distribution: Telegram FZ-LLC (C67CF9S4VU)"
+          REFRESH_OK=1
+          for prof in "$TG_DIR/build-system/fake-codesigning/profiles/"*.mobileprovision; do
+            base="$(basename "$prof")"
+            tmp_plist="$(mktemp)"
+            if security cms -D -i "$prof" > "$tmp_plist" 2>/dev/null \
+              && plutil -replace ExpirationDate -date "2030-10-28T00:00:00Z" "$tmp_plist" \
+              && security cms -S -k temp.keychain -N "$SIGN_ID" -i "$tmp_plist" -o "$FRESH_CS/profiles/$base" 2>/dev/null \
+              && security cms -D -i "$FRESH_CS/profiles/$base" >/dev/null 2>&1; then
+              rm -f "$tmp_plist"
+            else
+              rm -f "$tmp_plist"
+              REFRESH_OK=0
+              cp -f "$prof" "$FRESH_CS/profiles/$base"
+            fi
+          done
+          echo "Profile expiration refresh ok=$REFRESH_OK"
 
           mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
-          cp -f "$TG_DIR/build-system/fake-codesigning/profiles/"*.mobileprovision \
-            "$HOME/Library/MobileDevice/Provisioning Profiles/" || true
+          cp -f "$FRESH_CS/profiles/"*.mobileprovision "$HOME/Library/MobileDevice/Provisioning Profiles/" || true
 
-      - name: 5a. Fast-Fail Compile TurboVideoEngine Module
-        script: |
-          set -euo pipefail
-          TG_DIR="$HOME/Telegram-iOS"
-          mkdir -p "$HOME/telegram-bazel-cache"
-          cd "$TG_DIR"
-          python3 build-system/Make/Make.py \
-            --cacheDir="$HOME/telegram-bazel-cache" \
-            --overrideXcodeVersion \
-            build \
-            --configurationPath="$CM_BUILD_DIR/tg-build-config.json" \
-            --codesigningInformationPath="$TG_DIR/build-system/fake-codesigning" \
-            --buildNumber="${PROJECT_BUILD_NUMBER:-$BUILD_NUMBER}" \
-            --configuration=release_arm64 \
-            --enableParallelSwiftmoduleGeneration \
-            --target=//submodules/TurboVideoEngine:TurboVideoEngine
-
-      - name: 5b. Build Full Release ARM64 IPA via Bazel (Make.py)
+      - name: 5. Build Release ARM64 IPA via Bazel (Make.py)
         script: |
           set -euo pipefail
           TG_DIR="$HOME/Telegram-iOS"
@@ -140,7 +162,7 @@ workflows:
             --overrideXcodeVersion \
             build \
             --configurationPath="$CM_BUILD_DIR/tg-build-config.json" \
-            --codesigningInformationPath="$TG_DIR/build-system/fake-codesigning" \
+            --codesigningInformationPath="$CM_BUILD_DIR/fresh-codesigning" \
             --buildNumber="${PROJECT_BUILD_NUMBER:-$BUILD_NUMBER}" \
             --configuration=release_arm64 \
             --enableParallelSwiftmoduleGeneration \

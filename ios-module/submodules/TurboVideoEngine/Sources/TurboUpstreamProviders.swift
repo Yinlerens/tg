@@ -257,17 +257,15 @@ public final class TurboLocalMTProtoUpstream: TurboChunkUpstream {
         let range: Range<Int64> = offset ..< end
         let resource = self.descriptor.fileReference.media.resource
         let resRef = self.descriptor.fileReference.resourceReference(resource)
-        let contentType = MediaResourceUserContentType(file: self.descriptor.fileReference.media)
-        let statsCat = statsCategoryForFileWithAttributes(self.descriptor.fileReference.media.attributes)
 
         // Drive high-priority (.maximum) MTProto range fetch into Postbox.MediaBox
         let fetchDisp = fetchedMediaResource(
             mediaBox: self.postbox.mediaBox,
             userLocation: self.descriptor.userLocation,
-            userContentType: contentType,
+            userContentType: .video,
             reference: resRef,
             ranges: [(range, .maximum)],
-            statsCategory: statsCat
+            statsCategory: .generic
         ).start()
 
         let dataDisp = (self.postbox.mediaBox.resourceData(
@@ -295,15 +293,13 @@ public final class TurboLocalMTProtoUpstream: TurboChunkUpstream {
         let end = min(self.descriptor.totalSize, byteOffset + 4 * 1024 * 1024)
         guard end > byteOffset else { return }
         let resRef = self.descriptor.fileReference.resourceReference(resource)
-        let contentType = MediaResourceUserContentType(file: self.descriptor.fileReference.media)
-        let statsCat = statsCategoryForFileWithAttributes(self.descriptor.fileReference.media.attributes)
         _ = fetchedMediaResource(
             mediaBox: self.postbox.mediaBox,
             userLocation: self.descriptor.userLocation,
-            userContentType: contentType,
+            userContentType: .video,
             reference: resRef,
             ranges: [(byteOffset ..< end, .maximum)],
-            statsCategory: statsCat
+            statsCategory: .generic
         ).start()
     }
 }
