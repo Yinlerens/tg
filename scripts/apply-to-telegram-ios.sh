@@ -1,19 +1,26 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# One-command installer for macOS build machine:
-# Clones or updates Telegram-iOS, copies submodules/TurboVideoEngine, and applies the surgical patch.
+# One-command installer for macOS / Codemagic CI:
+# Clones (if missing) official Telegram-iOS at pinned commit, copies submodules/TurboVideoEngine,
+# and applies the verified surgical patch.
 #
 # Usage:
 #   ./apply-to-telegram-ios.sh /path/to/Telegram-iOS
 
 TARGET_DIR="${1:-./Telegram-iOS}"
+UPSTREAM_REF="${TG_UPSTREAM_REF:-4334a025cfdfcbf10ed5d98d5f07914797e7c19f}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 if [ ! -d "${TARGET_DIR}/.git" ]; then
-    echo "[1/3] Cloning official Telegram-iOS main branch into ${TARGET_DIR}..."
-    git clone --recursive --depth 1 https://github.com/TelegramMessenger/Telegram-iOS.git "${TARGET_DIR}"
+    echo "[1/3] Cloning official Telegram-iOS @ ${UPSTREAM_REF} into ${TARGET_DIR}..."
+    mkdir -p "${TARGET_DIR}"
+    git -C "${TARGET_DIR}" init
+    git -C "${TARGET_DIR}" remote add origin https://github.com/TelegramMessenger/Telegram-iOS.git
+    git -C "${TARGET_DIR}" fetch --depth 1 origin "${UPSTREAM_REF}"
+    git -C "${TARGET_DIR}" checkout FETCH_HEAD
+    git -C "${TARGET_DIR}" submodule update --init --recursive --depth 1 --jobs 8
 else
     echo "[1/3] Using existing Telegram-iOS repo at ${TARGET_DIR}"
 fi
@@ -28,10 +35,3 @@ git -C "${TARGET_DIR}" apply "${ROOT_DIR}/ios-patches/telegram-ios-turbo.patch"
 
 echo ""
 echo "[OK] TurboVideoEngine integrated cleanly into ${TARGET_DIR}!"
-echo "Next on macOS (with Xcode + Bazel installed):"
-echo "  cd \"${TARGET_DIR}\""
-echo "  python3 build-system/Make/Make.py \\"
-echo "    --cacheDir=\"\$HOME/telegram-bazel-cache\" \\"
-echo "    generateProject \\"
-echo "    --configurationPath=\"build-system/template_minimal_development_configuration.json\" \\"
-echo "    --xcodeManagedCodesigning"

@@ -45,7 +45,18 @@ sudo systemctl enable --now tgmedia-edge
 tgmedia-edge print-token   # 复制 Token 填入 iOS App（安全存于 Keychain）
 ```
 
-### 2. 在 macOS 上编译二改版 `Telegram-iOS`
+### 2. 使用 Codemagic 云端打包 IPA（推荐，无需 Mac）
+
+仓库根目录已内置 [codemagic.yaml](codemagic.yaml)（使用 `mac_mini_m2` + `fake-codesigning` 自动出 SideStore / AltStore / TrollStore / Feather 可直接重签安装的 `Telegram-Turbo-arm64.ipa`）：
+
+1. 在 Codemagic 导入仓库 `https://github.com/Yinlerens/tg.git`。
+2. 在 **Environment variables** 新建分组 **`telegram_creds`**，添加两个加密变量（从 https://my.telegram.org 获取）：
+   - `TG_API_ID`
+   - `TG_API_HASH`
+3. 选择工作流 **`Telegram-iOS Turbo Video (Sideload IPA)`** 点击 **Start new build**。
+4. 构建完成后直接下载 Artifacts 中的 `Telegram-Turbo-arm64.ipa` 用 SideStore / AltStore / TrollStore 安装（首次冷编译约 40–60 分钟，后续命中 Bazel 缓存约 5–10 分钟）。
+
+### 2b. 本地 macOS 编译（可选）
 
 ```bash
 chmod +x scripts/apply-to-telegram-ios.sh

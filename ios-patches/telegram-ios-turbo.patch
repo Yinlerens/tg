@@ -1,3 +1,28 @@
+diff --git a/submodules/Postbox/AllowedImporters.txt b/submodules/Postbox/AllowedImporters.txt
+index 7bcf2a9..e020e3a 100644
+--- a/submodules/Postbox/AllowedImporters.txt
++++ b/submodules/Postbox/AllowedImporters.txt
+@@ -92,3 +92,7 @@ submodules/TelegramUniversalVideoContent/Sources/SystemVideoContent.swift
+ submodules/TelegramUniversalVideoContent/Sources/WebEmbedVideoContent.swift
+ submodules/TemporaryCachedPeerDataManager/Sources/ChannelMemberCategoryListContext.swift
+ submodules/TemporaryCachedPeerDataManager/Sources/PeerChannelMemberCategoriesContextsManager.swift
++submodules/TurboVideoEngine/Sources/TurboChannelPrefetcher.swift
++submodules/TurboVideoEngine/Sources/TurboUpstreamProviders.swift
++submodules/TurboVideoEngine/Sources/TurboVideoContentNode.swift
++submodules/TurboVideoEngine/Sources/TurboVideoRouter.swift
+diff --git a/submodules/Postbox/AllowedPostboxAccess.txt b/submodules/Postbox/AllowedPostboxAccess.txt
+index ef59f08..1457676 100644
+--- a/submodules/Postbox/AllowedPostboxAccess.txt
++++ b/submodules/Postbox/AllowedPostboxAccess.txt
+@@ -232,6 +232,8 @@ submodules/TelegramUniversalVideoContent/Sources/PlatformVideoContent.swift
+ submodules/TemporaryCachedPeerDataManager/Sources/ChannelMemberCategoryListContext.swift
+ submodules/TemporaryCachedPeerDataManager/Sources/PeerChannelMemberCategoriesContextsManager.swift
+ submodules/TranslateUI/Sources/ChatTranslation.swift
++submodules/TurboVideoEngine/Sources/TurboUpstreamProviders.swift
++submodules/TurboVideoEngine/Sources/TurboVideoContentNode.swift
+ submodules/UndoUI/Sources/UndoOverlayControllerNode.swift
+ submodules/WallpaperBackgroundNode/Sources/WallpaperBackgroundNode.swift
+ submodules/WallpaperResources/Sources/WallpaperResources.swift
 diff --git a/submodules/SettingsUI/BUILD b/submodules/SettingsUI/BUILD
 index 026ef03..ad0b458 100644
 --- a/submodules/SettingsUI/BUILD
