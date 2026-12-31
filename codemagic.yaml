@@ -33,6 +33,15 @@ workflows:
           echo "Xcode:"
           xcodebuild -version
           echo "Xcode path: $(xcode-select -p)"
+          echo "Ensuring Xcode Metal Toolchain is installed (required by Xcode 26+/27+)..."
+          for try in 1 2 3; do
+            if xcrun metal --version >/dev/null 2>&1; then
+              break
+            fi
+            echo "Downloading MetalToolchain (attempt ${try}/3)..."
+            xcodebuild -downloadComponent MetalToolchain || sleep 15
+          done
+          xcrun metal --version
           echo "Disk space:"
           df -h "$HOME" "$CM_BUILD_DIR"
 
@@ -101,14 +110,30 @@ workflows:
           cp -f "$TG_DIR/build-system/fake-codesigning/profiles/"*.mobileprovision \
             "$HOME/Library/MobileDevice/Provisioning Profiles/" || true
 
-      - name: 5. Build Release ARM64 IPA via Bazel (Make.py)
+      - name: 5a. Fast-Fail Compile TurboVideoEngine Module
+        script: |
+          set -euo pipefail
+          TG_DIR="$HOME/Telegram-iOS"
+          mkdir -p "$HOME/telegram-bazel-cache"
+          cd "$TG_DIR"
+          python3 build-system/Make/Make.py \
+            --cacheDir="$HOME/telegram-bazel-cache" \
+            --overrideXcodeVersion \
+            build \
+            --configurationPath="$CM_BUILD_DIR/tg-build-config.json" \
+            --codesigningInformationPath="$TG_DIR/build-system/fake-codesigning" \
+            --buildNumber="${PROJECT_BUILD_NUMBER:-$BUILD_NUMBER}" \
+            --configuration=release_arm64 \
+            --enableParallelSwiftmoduleGeneration \
+            --target=//submodules/TurboVideoEngine:TurboVideoEngine
+
+      - name: 5b. Build Full Release ARM64 IPA via Bazel (Make.py)
         script: |
           set -euo pipefail
           TG_DIR="$HOME/Telegram-iOS"
           OUT_DIR="$CM_BUILD_DIR/artifacts"
-          mkdir -p "$OUT_DIR" "$HOME/telegram-bazel-cache" "$HOME/telegram-bazel-bin"
+          mkdir -p "$OUT_DIR" "$HOME/telegram-bazel-cache"
 
-          # Keep downloaded Bazel binary inside cached directory for faster warm builds
           cd "$TG_DIR"
           python3 build-system/Make/Make.py \
             --cacheDir="$HOME/telegram-bazel-cache" \
