@@ -55,6 +55,7 @@ type Service struct {
 	client        *telegram.Client
 	api           *tg.Client
 	dcPool        map[int]telegram.CloseInvoker
+	dcConnecting  map[int]*dcConnectCall
 	connected     bool
 	authenticated bool
 	userDisplay   string
@@ -62,6 +63,12 @@ type Service struct {
 	readyCh       chan struct{}
 	readyOnce     sync.Once
 	floodUntil    atomic.Int64 // unix nanos for global backoff on FLOOD_WAIT
+}
+
+type dcConnectCall struct {
+	done chan struct{}
+	inv  telegram.CloseInvoker
+	err  error
 }
 
 func NewService(appID int, appHash, sessionPath string, workersPerVideo int) *Service {
@@ -74,6 +81,7 @@ func NewService(appID int, appHash, sessionPath string, workersPerVideo int) *Se
 		sessionPath:     sessionPath,
 		workersPerVideo: workersPerVideo,
 		dcPool:          make(map[int]telegram.CloseInvoker),
+		dcConnecting:    make(map[int]*dcConnectCall),
 		readyCh:         make(chan struct{}),
 	}
 }
@@ -220,21 +228,62 @@ func (s *Service) getDCAPI(ctx context.Context, dcID int) (*tg.Client, error) {
 		s.mu.Unlock()
 		return tg.NewClient(inv), nil
 	}
+	// Singleflight per DC: NEVER let 6 concurrent workers call auth.exportAuthorization simultaneously
+	// (causes Telegram 400 AUTH_BYTES_INVALID and 420 FLOOD_WAIT)!
+	if call, ok := s.dcConnecting[dcID]; ok {
+		s.mu.Unlock()
+		select {
+		case <-call.done:
+			if call.err != nil {
+				return nil, call.err
+			}
+			return tg.NewClient(call.inv), nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+
+	call := &dcConnectCall{done: make(chan struct{})}
+	s.dcConnecting[dcID] = call
 	s.mu.Unlock()
 
-	inv, err := client.DC(ctx, dcID, int64(s.workersPerVideo))
-	if err != nil {
-		return nil, fmt.Errorf("connect DC %d: %w", dcID, err)
+	var inv telegram.CloseInvoker
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		connCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		inv, err = client.DC(connCtx, dcID, int64(s.workersPerVideo))
+		cancel()
+		if err == nil {
+			break
+		}
+		if d, ok := tgerr.AsFloodWait(err); ok && d <= 15*time.Second {
+			log.Printf("[telegram] DC %d auth export FLOOD_WAIT %v, sleeping...", dcID, d)
+			time.Sleep(d + 250*time.Millisecond)
+			continue
+		}
+		if strings.Contains(err.Error(), "AUTH_BYTES_INVALID") {
+			log.Printf("[telegram] DC %d transient AUTH_BYTES_INVALID, retrying (%d/3)...", dcID, attempt+1)
+			time.Sleep(600 * time.Millisecond)
+			continue
+		}
+		break
 	}
 
 	s.mu.Lock()
-	if existing, ok := s.dcPool[dcID]; ok {
-		s.mu.Unlock()
-		_ = inv.Close()
-		return tg.NewClient(existing), nil
+	delete(s.dcConnecting, dcID)
+	if err == nil {
+		s.dcPool[dcID] = inv
+		call.inv = inv
+		log.Printf("[telegram] DC %d pool established cleanly (%d workers)", dcID, s.workersPerVideo)
+	} else {
+		call.err = fmt.Errorf("connect DC %d: %w", dcID, err)
 	}
-	s.dcPool[dcID] = inv
+	close(call.done)
 	s.mu.Unlock()
+
+	if err != nil {
+		return nil, call.err
+	}
 	return tg.NewClient(inv), nil
 }
 

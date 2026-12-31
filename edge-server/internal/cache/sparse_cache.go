@@ -15,6 +15,7 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"tgmedia-edge/internal/mp4"
@@ -291,10 +292,18 @@ func (m *Manager) listDiskEntries() []diskEntryInfo {
 			}
 			var sz int64
 			if fi, err := os.Stat(filepath.Join(dir, "data.bin")); err == nil {
-				sz += fi.Size()
+				if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Blocks > 0 {
+					sz += st.Blocks * 512
+				} else {
+					sz += fi.Size()
+				}
 			}
 			if fi, err := os.Stat(filepath.Join(dir, "faststart.mp4")); err == nil {
-				sz += fi.Size()
+				if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Blocks > 0 {
+					sz += st.Blocks * 512
+				} else {
+					sz += fi.Size()
+				}
 			}
 			last := meta.LastAccessUnix
 			if last == 0 {

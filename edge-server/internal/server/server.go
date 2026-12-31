@@ -500,6 +500,30 @@ func (s *Server) serveEntryStream(w http.ResponseWriter, r *http.Request, entry 
 	}
 
 	contentLength := end - start + 1
+	flusher, canFlush := w.(http.Flusher)
+	buf := make([]byte, 256*1024)
+	cur := start
+	remaining := contentLength
+
+	// Pre-fetch the first slice BEFORE writing HTTP 200/206 headers so any upstream error
+	// returns a clean HTTP 502 instead of truncating mid-stream.
+	var firstChunk []byte
+	if r.Method != http.MethodHead && remaining > 0 {
+		firstLen := int64(len(buf))
+		if firstLen > remaining {
+			firstLen = remaining
+		}
+		n, err := entry.ReadAt(r.Context(), buf[:firstLen], cur)
+		if err != nil && !errors.Is(err, io.EOF) && n == 0 {
+			log.Printf("[stream] first-slice read error at offset %d: %v", cur, err)
+			http.Error(w, fmt.Sprintf("upstream read error: %v", err), http.StatusBadGateway)
+			return
+		}
+		if n > 0 {
+			firstChunk = buf[:n]
+		}
+	}
+
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("Content-Length", strconv.FormatInt(contentLength, 10))
@@ -519,11 +543,16 @@ func (s *Server) serveEntryStream(w http.ResponseWriter, r *http.Request, entry 
 		return
 	}
 
-	// Stream chunks smoothly with 256 KiB write buffer & immediate flush
-	flusher, canFlush := w.(http.Flusher)
-	buf := make([]byte, 256*1024)
-	cur := start
-	remaining := contentLength
+	if len(firstChunk) > 0 {
+		if _, werr := w.Write(firstChunk); werr != nil {
+			return
+		}
+		if canFlush {
+			flusher.Flush()
+		}
+		cur += int64(len(firstChunk))
+		remaining -= int64(len(firstChunk))
+	}
 
 	for remaining > 0 {
 		if r.Context().Err() != nil {
