@@ -222,11 +222,10 @@ func (s *Service) getDCAPI(ctx context.Context, dcID int) (*tg.Client, error) {
 		}
 		return nil, errors.New(lastErr)
 	}
-	if dcID <= 0 {
+	if dcID <= 0 || (s.homeDC > 0 && dcID == s.homeDC) {
 		s.mu.Unlock()
 		return mainAPI, nil
 	}
-	homeDC := s.homeDC
 	if inv, ok := s.dcPool[dcID]; ok {
 		s.mu.Unlock()
 		return tg.NewClient(inv), nil
@@ -255,44 +254,34 @@ func (s *Service) getDCAPI(ctx context.Context, dcID int) (*tg.Client, error) {
 
 	var inv telegram.CloseInvoker
 	var err error
-	if dcID == homeDC {
-		// Same as Home DC: NEVER call client.DC (which invokes auth.exportAuthorization and fails with DC_ID_INVALID).
-		// Open a dedicated multi-connection pool directly on Home DC instead!
-		inv, err = client.Pool(int64(s.workersPerVideo))
-		if err != nil {
-			log.Printf("[telegram] Home DC %d pool error (%v), falling back to main API", dcID, err)
+	for attempt := 0; attempt < 3; attempt++ {
+		connCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		inv, err = client.DC(connCtx, dcID, int64(s.workersPerVideo))
+		cancel()
+		if err == nil {
+			break
+		}
+		if strings.Contains(err.Error(), "DC_ID_INVALID") {
+			// Defensive fallback: target DC is our Home DC -> use mainAPI directly
 			s.mu.Lock()
 			delete(s.dcConnecting, dcID)
+			call.inv = nil
 			call.err = nil
 			close(call.done)
 			s.mu.Unlock()
 			return mainAPI, nil
 		}
-	} else {
-		for attempt := 0; attempt < 3; attempt++ {
-			connCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-			inv, err = client.DC(connCtx, dcID, int64(s.workersPerVideo))
-			cancel()
-			if err == nil {
-				break
-			}
-			if strings.Contains(err.Error(), "DC_ID_INVALID") {
-				// Defensive fallback in case homeDC wasn't detected yet
-				inv, err = client.Pool(int64(s.workersPerVideo))
-				break
-			}
-			if d, ok := tgerr.AsFloodWait(err); ok && d <= 15*time.Second {
-				log.Printf("[telegram] DC %d auth export FLOOD_WAIT %v, sleeping...", dcID, d)
-				time.Sleep(d + 250*time.Millisecond)
-				continue
-			}
-			if strings.Contains(err.Error(), "AUTH_BYTES_INVALID") {
-				log.Printf("[telegram] DC %d transient AUTH_BYTES_INVALID, retrying (%d/3)...", dcID, attempt+1)
-				time.Sleep(600 * time.Millisecond)
-				continue
-			}
-			break
+		if d, ok := tgerr.AsFloodWait(err); ok && d <= 15*time.Second {
+			log.Printf("[telegram] DC %d auth export FLOOD_WAIT %v, sleeping...", dcID, d)
+			time.Sleep(d + 250*time.Millisecond)
+			continue
 		}
+		if strings.Contains(err.Error(), "AUTH_BYTES_INVALID") {
+			log.Printf("[telegram] DC %d transient AUTH_BYTES_INVALID, retrying (%d/3)...", dcID, attempt+1)
+			time.Sleep(600 * time.Millisecond)
+			continue
+		}
+		break
 	}
 
 	s.mu.Lock()
@@ -311,6 +300,15 @@ func (s *Service) getDCAPI(ctx context.Context, dcID int) (*tg.Client, error) {
 		return nil, call.err
 	}
 	return tg.NewClient(inv), nil
+}
+
+func (s *Service) evictDCPool(dcID int) {
+	s.mu.Lock()
+	if inv, ok := s.dcPool[dcID]; ok {
+		delete(s.dcPool, dcID)
+		go func() { _ = inv.Close() }()
+	}
+	s.mu.Unlock()
 }
 
 // NewDocumentFetcher creates a ChunkFetcher backed by MTProto upload.getFile on the target DC.
@@ -383,6 +381,12 @@ func (f *docChunkFetcher) FetchChunk(ctx context.Context, offset int64, limit in
 					f.svc.floodUntil.Store(time.Now().Add(d).UnixNano())
 					continue
 				}
+			}
+			errStr := err.Error()
+			if strings.Contains(errStr, "engine was closed") || strings.Contains(errStr, "connection dead") || strings.Contains(errStr, "EOF") {
+				f.svc.evictDCPool(dcID)
+				time.Sleep(250 * time.Millisecond)
+				continue
 			}
 			return nil, err
 		}

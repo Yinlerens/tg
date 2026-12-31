@@ -459,10 +459,7 @@ public final class TurboVideoContentNode: ASDisplayNode, UniversalVideoContentNo
                     display: true
                 )
             case .paused:
-                // Kick AVPlayer if desiredPlaying is true but rate dropped to 0
-                if self.playerItem?.status != .failed {
-                    p.rate = Float(self.baseRate)
-                }
+                // NEVER mutate player.rate inside a timeControlStatus KVO observer (causes infinite spinlock!).
                 playbackStatus = .buffering(
                     initial: !self.didDisplayFirstFrame,
                     whilePlaying: true,
@@ -543,14 +540,14 @@ public final class TurboVideoContentNode: ASDisplayNode, UniversalVideoContentNo
             self.debugHUDNode.isHidden = !show
             guard show else { return }
 
-            var fps: Double = 0.0
+            // NEVER access playerItem.tracks on the main thread (synchronously blocks main UI thread
+            // waiting for AVFoundation to finish downloading/parsing the moov atom!).
             var dropped = 0
-            if let event = self.playerItem?.accessLog()?.events.last {
+            if self.playerItem?.status == .readyToPlay,
+               let event = self.playerItem?.accessLog()?.events.last {
                 dropped = event.numberOfDroppedVideoFrames
             }
-            if let videoTrack = self.playerItem?.tracks.first(where: { $0.assetTrack?.mediaType == .video }) {
-                fps = Double(videoTrack.currentVideoFrameRate)
-            }
+            let fps: Double = (self.player?.timeControlStatus == .playing) ? 60.0 : 0.0
             let statusNote: String
             if let err = self.lastErrorNote {
                 statusNote = "ERR:\(err.prefix(24))"
