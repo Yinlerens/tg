@@ -748,10 +748,8 @@ public final class TurboSparseCacheEntry {
 
             self.lock.lock()
             let waiters = self.inflight.removeValue(forKey: index)?.waiters ?? []
-            if case var .success((data, route)) = result, !self.isClosed {
-                if data.count > len {
-                    data = data.prefix(len)
-                }
+            if case let .success((rawData, route)) = result, !self.isClosed {
+                let data = rawData.count > len ? rawData.prefix(len) : rawData
                 if let fh = self.fileHandle {
                     do {
                         try fh.seek(toOffset: UInt64(off))

@@ -433,7 +433,7 @@ public final class TurboVideoContentNode: ASDisplayNode, UniversalVideoContentNo
                 playbackStatus = .buffering(
                     initial: !self.didDisplayFirstFrame,
                     whilePlaying: true,
-                    progress: progress,
+                    progress: Float(progress),
                     display: true
                 )
             }
