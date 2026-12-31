@@ -209,7 +209,7 @@ func (s *Service) closeDCPools() {
 	s.connected = false
 }
 
-func (s *Service) getDCAPI(ctx context.Context, dcID int) (*tg.Client, error) {
+func (s *Service) getDCAPI(ctx context.Context, dcID int) (*tg.Client, telegram.CloseInvoker, error) {
 	s.mu.Lock()
 	client := s.client
 	mainAPI := s.api
@@ -220,15 +220,14 @@ func (s *Service) getDCAPI(ctx context.Context, dcID int) (*tg.Client, error) {
 		if lastErr == "" {
 			lastErr = "telegram client not authenticated"
 		}
-		return nil, errors.New(lastErr)
+		return nil, nil, errors.New(lastErr)
 	}
-	if dcID <= 0 || (s.homeDC > 0 && dcID == s.homeDC) {
-		s.mu.Unlock()
-		return mainAPI, nil
+	if dcID <= 0 {
+		dcID = s.homeDC
 	}
 	if inv, ok := s.dcPool[dcID]; ok {
 		s.mu.Unlock()
-		return tg.NewClient(inv), nil
+		return tg.NewClient(inv), inv, nil
 	}
 	// Singleflight per DC: NEVER let 6 concurrent workers call auth.exportAuthorization simultaneously
 	// (causes Telegram 400 AUTH_BYTES_INVALID and 420 FLOOD_WAIT)!
@@ -237,59 +236,70 @@ func (s *Service) getDCAPI(ctx context.Context, dcID int) (*tg.Client, error) {
 		select {
 		case <-call.done:
 			if call.err != nil {
-				return nil, call.err
+				return nil, nil, call.err
 			}
 			if call.inv == nil {
-				return mainAPI, nil
+				return mainAPI, nil, nil
 			}
-			return tg.NewClient(call.inv), nil
+			return tg.NewClient(call.inv), call.inv, nil
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, nil, ctx.Err()
 		}
 	}
 
+	isHomeDC := (s.homeDC > 0 && dcID == s.homeDC)
 	call := &dcConnectCall{done: make(chan struct{})}
 	s.dcConnecting[dcID] = call
 	s.mu.Unlock()
 
 	var inv telegram.CloseInvoker
 	var err error
-	for attempt := 0; attempt < 3; attempt++ {
-		connCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		inv, err = client.DC(connCtx, dcID, int64(s.workersPerVideo))
-		cancel()
-		if err == nil {
+	if isHomeDC {
+		// Home DC: open dedicated multi-connection data pool (6 parallel TCP sockets, no exportAuthorization needed)
+		inv, err = client.Pool(int64(s.workersPerVideo))
+		if err != nil {
+			log.Printf("[telegram] Home DC %d Pool() failed (%v), falling back to mainAPI", dcID, err)
+			inv = nil
+			err = nil
+		}
+	} else {
+		for attempt := 0; attempt < 3; attempt++ {
+			connCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			inv, err = client.DC(connCtx, dcID, int64(s.workersPerVideo))
+			cancel()
+			if err == nil {
+				break
+			}
+			if strings.Contains(err.Error(), "DC_ID_INVALID") {
+				inv, err = client.Pool(int64(s.workersPerVideo))
+				if err != nil {
+					inv = nil
+					err = nil
+				}
+				break
+			}
+			if d, ok := tgerr.AsFloodWait(err); ok && d <= 15*time.Second {
+				log.Printf("[telegram] DC %d auth export FLOOD_WAIT %v, sleeping...", dcID, d)
+				time.Sleep(d + 250*time.Millisecond)
+				continue
+			}
+			if strings.Contains(err.Error(), "AUTH_BYTES_INVALID") {
+				log.Printf("[telegram] DC %d transient AUTH_BYTES_INVALID, retrying (%d/3)...", dcID, attempt+1)
+				time.Sleep(600 * time.Millisecond)
+				continue
+			}
 			break
 		}
-		if strings.Contains(err.Error(), "DC_ID_INVALID") {
-			// Defensive fallback: target DC is our Home DC -> use mainAPI directly
-			s.mu.Lock()
-			delete(s.dcConnecting, dcID)
-			call.inv = nil
-			call.err = nil
-			close(call.done)
-			s.mu.Unlock()
-			return mainAPI, nil
-		}
-		if d, ok := tgerr.AsFloodWait(err); ok && d <= 15*time.Second {
-			log.Printf("[telegram] DC %d auth export FLOOD_WAIT %v, sleeping...", dcID, d)
-			time.Sleep(d + 250*time.Millisecond)
-			continue
-		}
-		if strings.Contains(err.Error(), "AUTH_BYTES_INVALID") {
-			log.Printf("[telegram] DC %d transient AUTH_BYTES_INVALID, retrying (%d/3)...", dcID, attempt+1)
-			time.Sleep(600 * time.Millisecond)
-			continue
-		}
-		break
 	}
 
 	s.mu.Lock()
 	delete(s.dcConnecting, dcID)
 	if err == nil {
-		s.dcPool[dcID] = inv
-		call.inv = inv
-		log.Printf("[telegram] DC %d pool established cleanly (%d workers)", dcID, s.workersPerVideo)
+		if inv != nil {
+			s.dcPool[dcID] = inv
+			call.inv = inv
+			log.Printf("[telegram] DC %d pool established cleanly (%d workers)", dcID, s.workersPerVideo)
+		}
 	} else {
 		call.err = fmt.Errorf("connect DC %d: %w", dcID, err)
 	}
@@ -297,16 +307,22 @@ func (s *Service) getDCAPI(ctx context.Context, dcID int) (*tg.Client, error) {
 	s.mu.Unlock()
 
 	if err != nil {
-		return nil, call.err
+		return nil, nil, call.err
 	}
-	return tg.NewClient(inv), nil
+	if inv == nil {
+		return mainAPI, nil, nil
+	}
+	return tg.NewClient(inv), inv, nil
 }
 
-func (s *Service) evictDCPool(dcID int) {
+func (s *Service) evictDCPoolIfMatch(dcID int, target telegram.CloseInvoker) {
+	if target == nil {
+		return
+	}
 	s.mu.Lock()
-	if inv, ok := s.dcPool[dcID]; ok {
+	if cur, ok := s.dcPool[dcID]; ok && cur == target {
 		delete(s.dcPool, dcID)
-		go func() { _ = inv.Close() }()
+		go func() { _ = cur.Close() }()
 	}
 	s.mu.Unlock()
 }
@@ -356,7 +372,7 @@ func (f *docChunkFetcher) FetchChunk(ctx context.Context, offset int64, limit in
 		}
 		f.mu.Unlock()
 
-		api, err := f.svc.getDCAPI(ctx, dcID)
+		api, poolInv, err := f.svc.getDCAPI(ctx, dcID)
 		if err != nil {
 			return nil, err
 		}
@@ -369,6 +385,9 @@ func (f *docChunkFetcher) FetchChunk(ctx context.Context, offset int64, limit in
 			Limit:        reqLimit,
 		})
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			// Handle FILE_MIGRATE_X automatically
 			if rpcErr, ok := tgerr.As(err); ok {
 				if rpcErr.Type == "FILE_MIGRATE" && rpcErr.Argument > 0 {
@@ -383,9 +402,18 @@ func (f *docChunkFetcher) FetchChunk(ctx context.Context, offset int64, limit in
 				}
 			}
 			errStr := err.Error()
-			if strings.Contains(errStr, "engine was closed") || strings.Contains(errStr, "connection dead") || strings.Contains(errStr, "EOF") {
-				f.svc.evictDCPool(dcID)
-				time.Sleep(250 * time.Millisecond)
+			// Only evict the pool if the pool itself is permanently closed;
+			// transient per-connection EOF/engine errors are self-healed by gotd pool.DC on retry!
+			if strings.Contains(errStr, "DC is closed") || strings.Contains(errStr, "DC closed") {
+				f.svc.evictDCPoolIfMatch(dcID, poolInv)
+				time.Sleep(150 * time.Millisecond)
+				continue
+			}
+			if strings.Contains(errStr, "engine was closed") ||
+				strings.Contains(errStr, "engine forcibly closed") ||
+				strings.Contains(errStr, "connection dead") ||
+				strings.Contains(errStr, "EOF") {
+				time.Sleep(120 * time.Millisecond)
 				continue
 			}
 			return nil, err
@@ -428,9 +456,12 @@ func alignLimit(n int) int {
 // ResolveMessageDocument resolves a Telegram (chatID, messageID) into a downloadable DocumentDescriptor.
 // Supports positive user/basic-group IDs and Telegram -100xxxxxxxxxx supergroup/channel IDs.
 func (s *Service) ResolveMessageDocument(ctx context.Context, chatID int64, msgID int) (DocumentDescriptor, error) {
-	api, err := s.getDCAPI(ctx, 0)
-	if err != nil {
-		return DocumentDescriptor{}, err
+	s.mu.Lock()
+	api := s.api
+	authed := s.authenticated
+	s.mu.Unlock()
+	if !authed || api == nil {
+		return DocumentDescriptor{}, errors.New("telegram client not authenticated")
 	}
 
 	var msg tg.MessageClass

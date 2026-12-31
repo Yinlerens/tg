@@ -6,7 +6,7 @@ import RangeSet
 import SwiftSignalKit
 
 public protocol TurboChunkUpstream: AnyObject {
-    func fetchChunk(offset: Int64, length: Int, completion: @escaping (Result<(Data, TurboDataRoute), Error>) -> Void) -> TurboCancellable
+    func fetchChunk(offset: Int64, length: Int, isHighPriority: Bool, completion: @escaping (Result<(Data, TurboDataRoute), Error>) -> Void) -> TurboCancellable
     func notifySeekPreempt(byteOffset: Int64)
 }
 
@@ -364,6 +364,7 @@ public final class TurboSparseCacheEntry {
     private final class InflightFetch {
         var waiters: [(Result<(Data, TurboDataRoute), Error>) -> Void] = []
         var cancellable: TurboCancellable?
+        var isBackgroundOnly: Bool = false
     }
 
     private unowned let manager: TurboSparseCacheManager
@@ -392,6 +393,8 @@ public final class TurboSparseCacheEntry {
     private var inflight: [Int: InflightFetch] = [:]
     private var lookaheadGeneration: UInt64 = 0
     private var isPrefetchActive: Bool = false
+    private var lookaheadAnchorOffset: Int64 = -1
+    private var activeDemandReads: Int = 0
     private var activeReaderCount: Int = 0
     private var lastPersist: CFAbsoluteTime = 0
     private var lastRangePublish: CFAbsoluteTime = 0
@@ -573,8 +576,8 @@ public final class TurboSparseCacheEntry {
         return done
     }
 
-    /// Reads exact byte slice [offset, offset + length) from L1 RAM -> L2 Disk -> Parallel Upstream,
-    /// while concurrently scheduling parallel lookahead ahead of the playhead.
+    /// Reads exact byte slice [offset, offset + length) from L1 RAM -> L2 Disk -> Parallel Upstream
+    /// at HIGHEST priority, cancelling stale prefetch immediately when AVPlayer jumps to a real seek offset.
     public func readSlice(
         offset: Int64,
         length: Int,
@@ -589,28 +592,59 @@ public final class TurboSparseCacheEntry {
         let startChunk = Int(offset / Int64(self.chunkSize))
         let endChunk = Int((offset + Int64(clampedLen) - 1) / Int64(self.chunkSize))
 
+        // If AVPlayer jumped far away from previous lookahead anchor (real stco seek offset!),
+        // immediately cancel stale background prefetch tasks so 100% of bandwidth serves this seek!
+        var jumpedFar = false
         if scheduleLookahead {
-            self.triggerParallelLookahead(fromOffset: offset + Int64(clampedLen))
+            self.lock.lock()
+            if self.lookaheadAnchorOffset >= 0 && abs(offset - self.lookaheadAnchorOffset) > 4 * 1024 * 1024 {
+                jumpedFar = true
+                self.lookaheadAnchorOffset = offset
+            } else if self.lookaheadAnchorOffset < 0 {
+                self.lookaheadAnchorOffset = offset
+            } else {
+                self.lookaheadAnchorOffset = max(self.lookaheadAnchorOffset, offset)
+            }
+            self.lock.unlock()
+            if jumpedFar {
+                self.cancelStaleBackgroundPrefetches()
+            }
+        }
+
+        self.lock.lock()
+        self.activeDemandReads += 1
+        self.lock.unlock()
+
+        let wrappedCompletion: (Result<Data, Error>) -> Void = { [weak self] res in
+            if let self {
+                self.lock.lock()
+                self.activeDemandReads = max(0, self.activeDemandReads - 1)
+                self.lock.unlock()
+                if scheduleLookahead, case .success = res {
+                    self.triggerParallelLookahead(fromOffset: offset + Int64(clampedLen))
+                }
+            }
+            completion(res)
         }
 
         if startChunk == endChunk {
             let innerOff = Int(offset % Int64(self.chunkSize))
-            return self.fetchOrReadChunk(index: startChunk) { result in
+            return self.fetchOrReadChunk(index: startChunk, isDemand: true) { result in
                 switch result {
                 case let .success((chunkData, _)):
                     let safeEnd = min(chunkData.count, innerOff + clampedLen)
                     if innerOff >= safeEnd {
-                        completion(.success(Data()))
+                        wrappedCompletion(.success(Data()))
                     } else {
-                        completion(.success(chunkData.subdata(in: innerOff ..< safeEnd)))
+                        wrappedCompletion(.success(chunkData.subdata(in: innerOff ..< safeEnd)))
                     }
                 case let .failure(err):
-                    completion(.failure(err))
+                    wrappedCompletion(.failure(err))
                 }
             }
         }
 
-        // Multi-chunk slice assembly (fetches all spanned chunks in parallel)
+        // Multi-chunk slice assembly (fetches all spanned chunks in parallel at high priority)
         let group = DispatchGroup()
         let stateLock = NSLock()
         var parts = [Int: Data]()
@@ -620,7 +654,7 @@ public final class TurboSparseCacheEntry {
 
         for idx in startChunk ... endChunk {
             group.enter()
-            let h = self.fetchOrReadChunk(index: idx) { result in
+            let h = self.fetchOrReadChunk(index: idx, isDemand: true) { result in
                 stateLock.lock()
                 switch result {
                 case let .success((d, _)):
@@ -639,9 +673,14 @@ public final class TurboSparseCacheEntry {
             let isCancelled = cancelled
             let err = firstError
             stateLock.unlock()
-            if isCancelled { return }
+            if isCancelled {
+                self.lock.lock()
+                self.activeDemandReads = max(0, self.activeDemandReads - 1)
+                self.lock.unlock()
+                return
+            }
             if let err {
-                completion(.failure(err))
+                wrappedCompletion(.failure(err))
                 return
             }
             var combined = Data(capacity: clampedLen)
@@ -656,7 +695,7 @@ public final class TurboSparseCacheEntry {
                 combined.append(chunkData.subdata(in: localStart ..< (localStart + take)))
                 cur += Int64(take)
             }
-            completion(.success(combined))
+            wrappedCompletion(.success(combined))
         }
 
         return TurboClosureCancellable {
@@ -667,20 +706,53 @@ public final class TurboSparseCacheEntry {
         }
     }
 
-    /// Cancels stale background lookahead and immediately focuses parallel workers on the seek target.
-    public func preemptSeek(toByteOffset byteOffset: Int64) {
+    /// Cancels ALL stale background prefetch HTTP tasks immediately without guessing a wrong linear byte offset.
+    /// Lets AVPlayer's exact stco byte request execute first with 100% of pipe bandwidth!
+    public func cancelPrefetchForSeek() {
+        self.cancelStaleBackgroundPrefetches()
+        self.lock.lock()
+        self.lookaheadAnchorOffset = -1
+        let up = self.upstream
+        self.lock.unlock()
+        up.notifySeekPreempt(byteOffset: -1)
+    }
+
+    private func cancelStaleBackgroundPrefetches() {
+        var toCancel: [TurboCancellable] = []
+        var keysToRemove: [Int] = []
         self.lock.lock()
         self.lookaheadGeneration &+= 1
         self.isPrefetchActive = false
+        for (idx, inf) in self.inflight where inf.isBackgroundOnly {
+            if let c = inf.cancellable {
+                toCancel.append(c)
+            }
+            keysToRemove.append(idx)
+        }
+        for idx in keysToRemove {
+            self.inflight.removeValue(forKey: idx)
+        }
+        self.lock.unlock()
+
+        for c in toCancel {
+            c.cancel()
+        }
+    }
+
+    /// Cancels stale background lookahead and focuses workers on an explicit byte offset.
+    public func preemptSeek(toByteOffset byteOffset: Int64) {
+        self.cancelStaleBackgroundPrefetches()
+        self.lock.lock()
+        self.lookaheadAnchorOffset = byteOffset
         let gen = self.lookaheadGeneration
         let up = self.upstream
         self.lock.unlock()
 
         up.notifySeekPreempt(byteOffset: byteOffset)
-        self.runParallelPrefetch(fromOffset: byteOffset, byteBudget: 16 * 1024 * 1024, generation: gen)
+        self.runParallelPrefetch(fromOffset: byteOffset, byteBudget: 8 * 1024 * 1024, generation: gen)
     }
 
-    /// Space-for-time: pull the entire video (or head+tail window) aggressively into L2 SSD.
+    /// Space-for-time: pull the entire video (or head+tail window) into L2 SSD at background priority.
     public func prefetchWindow(fromOffset: Int64, length: Int64) {
         self.lock.lock()
         let gen = self.lookaheadGeneration
@@ -688,12 +760,13 @@ public final class TurboSparseCacheEntry {
         self.runParallelPrefetch(fromOffset: fromOffset, byteBudget: length, generation: gen)
     }
 
-    /// Probes chunk 0 first (avoiding starving chunk 0 behind background workers), then pulls tail moov + head window.
+    /// Probes chunk 0 first at high priority, then pulls tail moov (6MB for huge >256MB files, 2MB otherwise) + head window.
     public func smartWarmup(headBytes: Int64, fullMaxBytes: Int64) {
-        _ = self.fetchOrReadChunk(index: 0) { [weak self] result in
+        _ = self.fetchOrReadChunk(index: 0, isDemand: true) { [weak self] result in
             guard let self, case .success = result else { return }
             if self.currentLayout == .tailMoov {
-                let tailLen = min(self.totalSize, Int64(2 * 1024 * 1024))
+                let tailWant: Int64 = (self.totalSize > 256 * 1024 * 1024) ? (6 * 1024 * 1024) : (2 * 1024 * 1024)
+                let tailLen = min(self.totalSize, tailWant)
                 self.prefetchWindow(fromOffset: max(0, self.totalSize - tailLen), length: tailLen)
             }
             let targetBytes: Int64 = (self.totalSize <= fullMaxBytes) ? self.totalSize : headBytes
@@ -715,8 +788,8 @@ public final class TurboSparseCacheEntry {
 
         let edgeReady = TurboVideoConfigStore.shared.isEdgeConfigured
         let windowSize: Int64 = edgeReady
-            ? (TurboVideoConfigStore.shared.current.enableWifiFullPreload ? 32 * 1024 * 1024 : 16 * 1024 * 1024)
-            : 8 * 1024 * 1024
+            ? (TurboVideoConfigStore.shared.current.enableWifiFullPreload ? 24 * 1024 * 1024 : 12 * 1024 * 1024)
+            : 6 * 1024 * 1024
         let budget = min(self.totalSize - fromOffset, windowSize)
         self.runParallelPrefetch(fromOffset: fromOffset, byteBudget: budget, generation: gen)
     }
@@ -749,7 +822,9 @@ public final class TurboSparseCacheEntry {
             self.lock.unlock()
 
             let edgeReady = TurboVideoConfigStore.shared.isEdgeConfigured
-            let maxWorkers = edgeReady ? TurboVideoConfigStore.shared.current.parallelRangeConnections : 2
+            // Reserve headroom for foreground AVPlayer demand reads by capping background prefetch at <= 4 workers
+            let configured = edgeReady ? TurboVideoConfigStore.shared.current.parallelRangeConnections : 2
+            let maxWorkers = max(1, min(4, configured))
             let workerCount = max(1, min(maxWorkers, missing.count))
             let queueLock = NSLock()
             var cursor = 0
@@ -788,7 +863,7 @@ public final class TurboSparseCacheEntry {
                     cursor += 1
                     queueLock.unlock()
 
-                    _ = self.fetchOrReadChunk(index: idx) { _ in
+                    _ = self.fetchOrReadChunk(index: idx, isDemand: false) { _ in
                         self.manager.diskQueue.async {
                             pumpNext()
                         }
@@ -803,6 +878,7 @@ public final class TurboSparseCacheEntry {
 
     private func fetchOrReadChunk(
         index: Int,
+        isDemand: Bool,
         completion: @escaping (Result<(Data, TurboDataRoute), Error>) -> Void
     ) -> TurboCancellable {
         guard index >= 0 && index < self.numChunks else {
@@ -822,7 +898,7 @@ public final class TurboSparseCacheEntry {
                 completion(.failure(NSError(domain: "TurboSparseCache", code: -1)))
                 return
             }
-            self.fetchOrReadChunkAfterDiskReady(index: index, rKey: rKey, completion: completion)
+            self.fetchOrReadChunkAfterDiskReady(index: index, rKey: rKey, isDemand: isDemand, completion: completion)
         }
         return TurboClosureCancellable {}
     }
@@ -830,6 +906,7 @@ public final class TurboSparseCacheEntry {
     private func fetchOrReadChunkAfterDiskReady(
         index: Int,
         rKey: String,
+        isDemand: Bool,
         completion: @escaping (Result<(Data, TurboDataRoute), Error>) -> Void
     ) {
         if let hot = self.manager.ramSlab.get(rKey) {
@@ -869,24 +946,27 @@ public final class TurboSparseCacheEntry {
                     self.telemetry?.recordChunkTransfer(bytes: data.count, elapsedSeconds: CFAbsoluteTimeGetCurrent() - t0, route: .l2Disk)
                     completion(.success((data, .l2Disk)))
                 } else {
-                    // Disk read failed (e.g. file purged by OS): clear bit and re-fetch from upstream
                     self.lock.lock()
                     self.clearChunkLocked(index)
                     self.lock.unlock()
-                    self.fetchOrReadChunkAfterDiskReady(index: index, rKey: rKey, completion: completion)
+                    self.fetchOrReadChunkAfterDiskReady(index: index, rKey: rKey, isDemand: isDemand, completion: completion)
                 }
             }
             return
         }
 
-        // Coalesce in-flight chunk fetch
+        // Coalesce in-flight chunk fetch; promote to non-cancellable if a foreground demand read joins!
         if let existing = self.inflight[index] {
+            if isDemand {
+                existing.isBackgroundOnly = false
+            }
             existing.waiters.append(completion)
             self.lock.unlock()
             return
         }
 
         let inflightObj = InflightFetch()
+        inflightObj.isBackgroundOnly = !isDemand
         inflightObj.waiters.append(completion)
         self.inflight[index] = inflightObj
         let up = self.upstream
@@ -894,7 +974,7 @@ public final class TurboSparseCacheEntry {
         self.lock.unlock()
 
         let startedAt = CFAbsoluteTimeGetCurrent()
-        let upstreamCancel = up.fetchChunk(offset: off, length: len) { [weak self] result in
+        let upstreamCancel = up.fetchChunk(offset: off, length: len, isHighPriority: isDemand) { [weak self] result in
             guard let self else { return }
             let elapsed = CFAbsoluteTimeGetCurrent() - startedAt
 
@@ -908,7 +988,6 @@ public final class TurboSparseCacheEntry {
                 hitRoute = route
                 finalResult = .success((data, route))
 
-                // Persist to sparse disk asynchronously on diskQueue (never stalls network/player delivery!)
                 self.lock.lock()
                 let localFD = self.isClosed ? -1 : self.fd
                 if localFD >= 0 && !data.isEmpty {
@@ -933,7 +1012,8 @@ public final class TurboSparseCacheEntry {
 
             // Deliver immediately from RAM to waiting proxy/player without waiting for disk flush!
             self.lock.lock()
-            let waiters = self.inflight.removeValue(forKey: index)?.waiters ?? []
+            let removed = self.inflight[index] === inflightObj ? self.inflight.removeValue(forKey: index) : nil
+            let waiters = removed?.waiters ?? inflightObj.waiters
             if let data = trimmedData, index == 0 && self.layout == .unknown {
                 self.layout = TurboMP4Layout.inspect(prefix: data)
             }
@@ -950,8 +1030,14 @@ public final class TurboSparseCacheEntry {
         }
 
         self.lock.lock()
-        inflightObj.cancellable = upstreamCancel
-        self.lock.unlock()
+        if self.inflight[index] === inflightObj {
+            inflightObj.cancellable = upstreamCancel
+            self.lock.unlock()
+        } else {
+            // Already cancelled by a seek before fetchChunk returned!
+            self.lock.unlock()
+            upstreamCancel.cancel()
+        }
     }
 
     private func markChunkPersisted(index: Int, data: Data) {

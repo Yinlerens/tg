@@ -93,7 +93,7 @@ public final class TurboEdgeHTTPClient {
 
     private init() {
         let cfg = URLSessionConfiguration.default
-        cfg.httpMaximumConnectionsPerHost = 12
+        cfg.httpMaximumConnectionsPerHost = 16
         cfg.timeoutIntervalForRequest = 20.0
         cfg.timeoutIntervalForResource = 120.0
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
@@ -137,6 +137,7 @@ public final class TurboEdgeHTTPClient {
         offset: Int64,
         length: Int,
         timeout: TimeInterval,
+        isHighPriority: Bool = true,
         completion: @escaping (Result<Data, Error>) -> Void
     ) -> TurboCancellable {
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
@@ -162,7 +163,7 @@ public final class TurboEdgeHTTPClient {
             }
             completion(.success(data))
         }
-        task.priority = URLSessionTask.highPriority
+        task.priority = isHighPriority ? URLSessionTask.highPriority : URLSessionTask.lowPriority
         task.resume()
         return TurboClosureCancellable {
             task.cancel()
@@ -247,6 +248,7 @@ public final class TurboLocalMTProtoUpstream: TurboChunkUpstream {
     public func fetchChunk(
         offset: Int64,
         length: Int,
+        isHighPriority: Bool,
         completion: @escaping (Result<(Data, TurboDataRoute), Error>) -> Void
     ) -> TurboCancellable {
         let end = min(self.descriptor.totalSize, offset + Int64(length))
@@ -258,13 +260,13 @@ public final class TurboLocalMTProtoUpstream: TurboChunkUpstream {
         let resource = self.descriptor.fileReference.media.resource
         let resRef = self.descriptor.fileReference.resourceReference(resource)
 
-        // Drive high-priority (.maximum) MTProto range fetch into Postbox.MediaBox
+        let priority: MediaBoxFetchPriority = isHighPriority ? .maximum : .elevated
         let fetchDisp = fetchedMediaResource(
             mediaBox: self.postbox.mediaBox,
             userLocation: self.descriptor.userLocation,
             userContentType: .video,
             reference: resRef,
-            ranges: [(range, .maximum)],
+            ranges: [(range, priority)],
             statsCategory: .generic
         ).start()
 
@@ -287,9 +289,15 @@ public final class TurboLocalMTProtoUpstream: TurboChunkUpstream {
         }
     }
 
+    public func cancelActiveLocalFetch() {
+        let resource = self.descriptor.fileReference.media.resource
+        self.postbox.mediaBox.cancelInteractiveResourceFetch(resource)
+    }
+
     public func notifySeekPreempt(byteOffset: Int64) {
         let resource = self.descriptor.fileReference.media.resource
         self.postbox.mediaBox.cancelInteractiveResourceFetch(resource)
+        guard byteOffset >= 0 else { return }
         let end = min(self.descriptor.totalSize, byteOffset + 4 * 1024 * 1024)
         guard end > byteOffset else { return }
         let resRef = self.descriptor.fileReference.resourceReference(resource)
@@ -306,7 +314,7 @@ public final class TurboLocalMTProtoUpstream: TurboChunkUpstream {
 
 /// Circuit-breaking hybrid upstream:
 /// 1. Secret chats -> ALWAYS local MTProto (zero bytes sent to VPS).
-/// 2. Cloud chats -> Korea VPS Edge HTTP/3+HTTP/2 parallel Range with fast 1.5s circuit-breaker failover to local MTProto!
+/// 2. Cloud chats -> Korea VPS Edge HTTP/3+HTTP/2 parallel Range with fast circuit-breaker failover to local MTProto!
 public final class TurboHybridUpstream: TurboChunkUpstream {
     private let descriptor: TurboMediaDescriptor
     private let localFallback: TurboLocalMTProtoUpstream
@@ -344,10 +352,11 @@ public final class TurboHybridUpstream: TurboChunkUpstream {
     public func fetchChunk(
         offset: Int64,
         length: Int,
+        isHighPriority: Bool,
         completion: @escaping (Result<(Data, TurboDataRoute), Error>) -> Void
     ) -> TurboCancellable {
         guard let edge = self.shouldUseKoreaVPS() else {
-            return self.localFallback.fetchChunk(offset: offset, length: length, completion: completion)
+            return self.localFallback.fetchChunk(offset: offset, length: length, isHighPriority: isHighPriority, completion: completion)
         }
 
         let boxLock = NSLock()
@@ -359,7 +368,8 @@ public final class TurboHybridUpstream: TurboChunkUpstream {
             token: edge.token,
             offset: offset,
             length: length,
-            timeout: edge.timeout
+            timeout: edge.timeout,
+            isHighPriority: isHighPriority
         ) { [weak self] result in
             guard let self else { return }
             boxLock.lock()
@@ -373,10 +383,19 @@ public final class TurboHybridUpstream: TurboChunkUpstream {
                 self.consecutiveFailures = 0
                 self.lock.unlock()
                 completion(.success((data, .koreaVPS)))
-            case .failure:
+            case let .failure(err):
+                let nsErr = err as NSError
+                if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+                    completion(.failure(err))
+                    return
+                }
                 self.recordEdgeFailure()
-                // Seamless mid-stream failover to local MTProto without surfacing an error to AVPlayer
-                let fallbackCancel = self.localFallback.fetchChunk(offset: offset, length: length, completion: completion)
+                // Only fail over to local MTProto for foreground demand reads; background prefetch drops cleanly
+                guard isHighPriority else {
+                    completion(.failure(err))
+                    return
+                }
+                let fallbackCancel = self.localFallback.fetchChunk(offset: offset, length: length, isHighPriority: true, completion: completion)
                 boxLock.lock()
                 if cancelled {
                     fallbackCancel.cancel()
@@ -408,17 +427,18 @@ public final class TurboHybridUpstream: TurboChunkUpstream {
                     "byte_offset": byteOffset,
                 ]
             )
-        } else {
+        } else if byteOffset >= 0 {
             self.localFallback.notifySeekPreempt(byteOffset: byteOffset)
+        } else {
+            self.localFallback.cancelActiveLocalFetch()
         }
     }
 
     private func recordEdgeFailure() {
         self.lock.lock()
         self.consecutiveFailures += 1
-        if self.consecutiveFailures >= 2 {
-            // Open circuit for 30s so subsequent chunks don't stall waiting on unreachable VPS
-            self.circuitOpenUntil = CFAbsoluteTimeGetCurrent() + 30.0
+        if self.consecutiveFailures >= 4 {
+            self.circuitOpenUntil = CFAbsoluteTimeGetCurrent() + 12.0
         }
         self.lock.unlock()
     }

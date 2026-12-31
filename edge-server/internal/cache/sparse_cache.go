@@ -369,18 +369,22 @@ type Entry struct {
 	chunkSize int
 	numChunks int
 
-	mu          sync.Mutex
-	meta        MediaMeta
-	bitmap      []byte
-	file        *os.File
-	fetcher     ChunkFetcher
-	inflight    map[int]*inflightChunk
-	dirtyMeta   bool
-	remuxing    bool
-	closed      bool
-	seekCancel  context.CancelFunc
-	readers     atomic.Int64
-	lastPersist time.Time
+	mu               sync.Mutex
+	meta             MediaMeta
+	bitmap           []byte
+	file             *os.File
+	fetcher          ChunkFetcher
+	inflight         map[int]*inflightChunk
+	dirtyMeta        bool
+	remuxing         bool
+	closed           bool
+	seekCancel       context.CancelFunc
+	lookaheadGen     uint64
+	lookaheadStart   int64
+	lookaheadEnd     int64
+	lookaheadRunning bool
+	readers          atomic.Int64
+	lastPersist      time.Time
 }
 
 type inflightChunk struct {
@@ -572,23 +576,46 @@ func (e *Entry) ramKey(idx int) string {
 	return fmt.Sprintf("%s#%d", e.meta.Key, idx)
 }
 
-// PreemptSeek cancels background lookahead from an old playhead and launches
-// fresh parallel lookahead from targetOffset immediately.
+// PreemptSeek cancels background lookahead from an old playhead immediately.
+// If targetOffset >= 0, launches a single bounded cancellable lookahead from targetOffset.
 func (e *Entry) PreemptSeek(targetOffset int64) {
 	e.mu.Lock()
 	if e.seekCancel != nil {
 		e.seekCancel()
 		e.seekCancel = nil
 	}
+	e.lookaheadRunning = false
+	if targetOffset < 0 || targetOffset >= e.meta.TotalSize {
+		e.lookaheadStart = 0
+		e.lookaheadEnd = 0
+		e.mu.Unlock()
+		return
+	}
+	e.lookaheadGen++
+	gen := e.lookaheadGen
 	ctx, cancel := context.WithCancel(context.Background())
 	e.seekCancel = cancel
+	e.lookaheadStart = targetOffset
+	e.lookaheadEnd = targetOffset + e.mgr.lookaheadBytes
+	e.lookaheadRunning = true
 	e.mu.Unlock()
 
-	go e.PrefetchRange(ctx, targetOffset, e.mgr.lookaheadBytes)
+	go func() {
+		defer e.markLookaheadDone(gen)
+		e.prefetchRangeInternal(ctx, targetOffset, e.mgr.lookaheadBytes, 3)
+	}()
+}
+
+func (e *Entry) markLookaheadDone(gen uint64) {
+	e.mu.Lock()
+	if e.lookaheadGen == gen {
+		e.lookaheadRunning = false
+	}
+	e.mu.Unlock()
 }
 
 // ReadAt ensures all bytes in [offset, offset+len(p)) are fetched (using RAM -> Disk -> MTProto)
-// and triggers proactive parallel lookahead ahead of the playhead.
+// and triggers bounded, cancellable lookahead ahead of the playhead without starving demand reads.
 func (e *Entry) ReadAt(ctx context.Context, p []byte, offset int64) (int, error) {
 	if offset >= e.meta.TotalSize {
 		return 0, io.EOF
@@ -605,13 +632,10 @@ func (e *Entry) ReadAt(ctx context.Context, p []byte, offset int64) (int, error)
 	cur := offset
 	end := offset + maxRead
 
-	// Kick off parallel lookahead asynchronously so subsequent reads hit RAM immediately.
-	e.triggerLookahead(end)
-
 	for cur < end {
 		idx := int(cur / int64(e.chunkSize))
 		chunkOff := int(cur % int64(e.chunkSize))
-		chunkData, err := e.getChunk(ctx, idx)
+		chunkData, err := e.getChunk(ctx, idx, false)
 		if err != nil {
 			if written > 0 {
 				return written, nil
@@ -625,6 +649,13 @@ func (e *Entry) ReadAt(ctx context.Context, p []byte, offset int64) (int, error)
 		written += n
 		cur += int64(n)
 	}
+
+	// Only schedule bounded lookahead AFTER serving the demand slice (never starve the current read!)
+	// Skip lookahead for tiny 2-byte AVPlayer range probes.
+	if maxRead > 4096 {
+		e.triggerLookahead(end)
+	}
+
 	if written == 0 {
 		return 0, io.EOF
 	}
@@ -635,22 +666,45 @@ func (e *Entry) triggerLookahead(fromOffset int64) {
 	if fromOffset >= e.meta.TotalSize {
 		return
 	}
+	window := e.mgr.lookaheadBytes
+	if window < int64(e.chunkSize)*4 {
+		window = int64(e.chunkSize) * 4
+	}
+	margin := int64(e.chunkSize) * 6 // 3 MiB
+
 	e.mu.Lock()
-	if e.seekCancel == nil {
-		ctx, cancel := context.WithCancel(context.Background())
-		e.seekCancel = cancel
+	// Already have an active lookahead comfortably covering fromOffset -> do NOT spawn redundant goroutines!
+	if e.lookaheadRunning && fromOffset >= e.lookaheadStart-margin && fromOffset+margin <= e.lookaheadEnd {
 		e.mu.Unlock()
-		go e.PrefetchRange(ctx, fromOffset, e.mgr.lookaheadBytes)
 		return
 	}
+	// If playhead jumped far away (seek!) or old lookahead finished, cancel old and start ONE bounded session
+	if e.seekCancel != nil {
+		e.seekCancel()
+		e.seekCancel = nil
+	}
+	e.lookaheadGen++
+	gen := e.lookaheadGen
+	ctx, cancel := context.WithCancel(context.Background())
+	e.seekCancel = cancel
+	e.lookaheadStart = fromOffset
+	e.lookaheadEnd = fromOffset + window
+	e.lookaheadRunning = true
 	e.mu.Unlock()
 
-	// Ensure immediate next few chunks are scheduled even within existing lookahead session
-	go e.PrefetchRange(context.Background(), fromOffset, int64(e.chunkSize)*int64(e.mgr.workersPerVideo))
+	// Use at most 3 workers for background lookahead so foreground demand reads always have free pool connections!
+	go func() {
+		defer e.markLookaheadDone(gen)
+		e.prefetchRangeInternal(ctx, fromOffset, window, 3)
+	}()
 }
 
 // PrefetchRange fetches [offset, offset+length) concurrently using up to WorkersPerVideo workers.
 func (e *Entry) PrefetchRange(ctx context.Context, offset, length int64) {
+	e.prefetchRangeInternal(ctx, offset, length, e.mgr.workersPerVideo)
+}
+
+func (e *Entry) prefetchRangeInternal(ctx context.Context, offset, length int64, maxWorkers int) {
 	if length <= 0 || offset >= e.meta.TotalSize {
 		return
 	}
@@ -668,7 +722,7 @@ func (e *Entry) PrefetchRange(ctx context.Context, offset, length int64) {
 	var missing []int
 	e.mu.Lock()
 	for idx := startIdx; idx <= endIdx && idx < e.numChunks; idx++ {
-		if !e.hasChunkLocked(idx) {
+		if !e.hasChunkLocked(idx) && e.inflight[idx] == nil {
 			missing = append(missing, idx)
 		}
 	}
@@ -677,7 +731,7 @@ func (e *Entry) PrefetchRange(ctx context.Context, offset, length int64) {
 		return
 	}
 
-	workers := e.mgr.workersPerVideo
+	workers := maxWorkers
 	if workers > len(missing) {
 		workers = len(missing)
 	}
@@ -700,7 +754,7 @@ func (e *Entry) PrefetchRange(ctx context.Context, offset, length int64) {
 				if ctx.Err() != nil {
 					return
 				}
-				_, _ = e.getChunk(ctx, idx)
+				_, _ = e.getChunk(ctx, idx, true)
 			}
 		}()
 	}
@@ -708,25 +762,23 @@ func (e *Entry) PrefetchRange(ctx context.Context, offset, length int64) {
 }
 
 // PrefetchSmartHead fetches the first headBytes, inspects MP4 layout, and if moov is at the tail,
-// immediately fetches the tail 2 MiB too so AVPlayer can parse metadata without stalling.
+// immediately fetches the tail 4 MiB too so AVPlayer can parse metadata without stalling.
 func (e *Entry) PrefetchSmartHead(ctx context.Context, headBytes, fullMaxBytes int64) {
 	if e.meta.TotalSize <= fullMaxBytes {
-		// Small/medium video: space-for-time -> pull entire file into Korea SSD!
-		e.PrefetchRange(ctx, 0, e.meta.TotalSize)
+		e.prefetchRangeInternal(ctx, 0, e.meta.TotalSize, 3)
 		return
 	}
-	// First chunk first so we can inspect MP4 box layout immediately
-	if _, err := e.getChunk(ctx, 0); err != nil {
+	if _, err := e.getChunk(ctx, 0, true); err != nil {
 		return
 	}
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		e.PrefetchRange(ctx, int64(e.chunkSize), headBytes-int64(e.chunkSize))
+		e.prefetchRangeInternal(ctx, int64(e.chunkSize), headBytes-int64(e.chunkSize), 2)
 	}()
 	if e.Meta().Layout == mp4.LayoutTailMoov {
-		tailBytes := int64(2 * 1024 * 1024)
+		tailBytes := int64(4 * 1024 * 1024)
 		tailStart := e.meta.TotalSize - tailBytes
 		if tailStart < 0 {
 			tailStart = 0
@@ -734,111 +786,125 @@ func (e *Entry) PrefetchSmartHead(ctx context.Context, headBytes, fullMaxBytes i
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			e.PrefetchRange(ctx, tailStart, tailBytes)
+			e.prefetchRangeInternal(ctx, tailStart, tailBytes, 2)
 		}()
 	}
 	wg.Wait()
 }
 
-func (e *Entry) getChunk(ctx context.Context, idx int) ([]byte, error) {
+func (e *Entry) getChunk(ctx context.Context, idx int, isBackground bool) ([]byte, error) {
 	if idx < 0 || idx >= e.numChunks {
 		return nil, io.EOF
 	}
-	// 1. Check L3-RAM hot slab first (0 disk syscall)
 	rKey := e.ramKey(idx)
-	if data, ok := e.mgr.ram.Get(rKey); ok {
-		e.mgr.ramHits.Add(1)
-		return data, nil
-	}
 
-	e.mu.Lock()
-	if e.closed {
+	for retries := 0; retries < 3; retries++ {
+		// 1. Check L3-RAM hot slab first (0 disk syscall)
+		if data, ok := e.mgr.ram.Get(rKey); ok {
+			e.mgr.ramHits.Add(1)
+			return data, nil
+		}
+
+		e.mu.Lock()
+		if e.closed {
+			e.mu.Unlock()
+			return nil, errors.New("cache entry closed")
+		}
+
+		// 2. Check SSD sparse file bitmap
+		if e.hasChunkLocked(idx) {
+			off, sz := e.chunkBounds(idx)
+			f := e.file
+			e.mu.Unlock()
+
+			buf := make([]byte, sz)
+			n, err := f.ReadAt(buf, off)
+			if err != nil && !errors.Is(err, io.EOF) {
+				return nil, err
+			}
+			buf = buf[:n]
+			e.mgr.ram.Put(rKey, buf)
+			e.mgr.diskHits.Add(1)
+			return buf, nil
+		}
+
+		// 3. Coalesce concurrent requests for the same chunk
+		if inf, ok := e.inflight[idx]; ok {
+			e.mu.Unlock()
+			select {
+			case <-inf.done:
+				// If a coalesced background prefetch was canceled by a seek, foreground demand readers retry immediately!
+				if !isBackground && errors.Is(inf.err, context.Canceled) && ctx.Err() == nil {
+					continue
+				}
+				return inf.data, inf.err
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+
+		fetcher := e.fetcher
+		if fetcher == nil {
+			e.mu.Unlock()
+			return nil, errors.New("no upstream fetcher configured for missing chunk")
+		}
+
+		inf := &inflightChunk{done: make(chan struct{})}
+		e.inflight[idx] = inf
 		e.mu.Unlock()
-		return nil, errors.New("cache entry closed")
-	}
 
-	// 2. Check SSD sparse file bitmap
-	if e.hasChunkLocked(idx) {
+		e.mgr.upstreamMisses.Add(1)
 		off, sz := e.chunkBounds(idx)
-		f := e.file
-		e.mu.Unlock()
 
-		buf := make([]byte, sz)
-		n, err := f.ReadAt(buf, off)
-		if err != nil && !errors.Is(err, io.EOF) {
-			return nil, err
-		}
-		buf = buf[:n]
-		e.mgr.ram.Put(rKey, buf)
-		e.mgr.diskHits.Add(1)
-		return buf, nil
-	}
-
-	// 3. Coalesce concurrent requests for the same chunk
-	if inf, ok := e.inflight[idx]; ok {
-		e.mu.Unlock()
-		select {
-		case <-inf.done:
-			return inf.data, inf.err
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-
-	fetcher := e.fetcher
-	if fetcher == nil {
-		e.mu.Unlock()
-		return nil, errors.New("no upstream fetcher configured for missing chunk")
-	}
-
-	inf := &inflightChunk{done: make(chan struct{})}
-	e.inflight[idx] = inf
-	e.mu.Unlock()
-
-	e.mgr.upstreamMisses.Add(1)
-	off, sz := e.chunkBounds(idx)
-
-	// Decouple upstream fetch context slightly so if one reader cancels, other waiters still complete
-	fetchCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	data, err := fetcher.FetchChunk(fetchCtx, off, sz)
-	cancel()
-
-	if err == nil && len(data) > sz {
-		data = data[:sz]
-	}
-
-	e.mu.Lock()
-	delete(e.inflight, idx)
-	if err == nil && !e.closed {
-		if _, werr := e.file.WriteAt(data, off); werr != nil {
-			err = werr
+		// Background prefetch/lookahead respects caller ctx immediately so seeks cancel stale RPCs;
+		// foreground demand reads get a focused 20s timeout.
+		var fetchCtx context.Context
+		var cancel context.CancelFunc
+		if isBackground {
+			fetchCtx, cancel = context.WithTimeout(ctx, 20*time.Second)
 		} else {
-			e.setChunkLocked(idx)
-			e.meta.LastAccessUnix = time.Now().Unix()
-			if idx == 0 && e.meta.Layout == mp4.LayoutUnknown {
-				e.meta.Layout = mp4.InspectHeader(data)
-			}
-			// Persist bitmap periodically or on completion
-			complete := e.isCompleteLocked()
-			if complete || time.Since(e.lastPersist) > 2*time.Second {
-				e.persistMetaLocked()
-			}
-			if complete && e.mgr.enableFastStartRemux && !e.meta.FastStartReady && !e.remuxing &&
-				mp4.NeedsRemuxForAVPlayer(e.meta.MimeType, e.meta.FileName, e.meta.Layout) {
-				e.remuxing = true
-				go e.runBackgroundRemux()
+			fetchCtx, cancel = context.WithTimeout(context.Background(), 20*time.Second)
+		}
+		data, err := fetcher.FetchChunk(fetchCtx, off, sz)
+		cancel()
+
+		if err == nil && len(data) > sz {
+			data = data[:sz]
+		}
+
+		e.mu.Lock()
+		delete(e.inflight, idx)
+		if err == nil && !e.closed {
+			if _, werr := e.file.WriteAt(data, off); werr != nil {
+				err = werr
+			} else {
+				e.setChunkLocked(idx)
+				e.meta.LastAccessUnix = time.Now().Unix()
+				if idx == 0 && e.meta.Layout == mp4.LayoutUnknown {
+					e.meta.Layout = mp4.InspectHeader(data)
+				}
+				complete := e.isCompleteLocked()
+				if complete || time.Since(e.lastPersist) > 2*time.Second {
+					e.persistMetaLocked()
+				}
+				if complete && e.mgr.enableFastStartRemux && !e.meta.FastStartReady && !e.remuxing &&
+					mp4.NeedsRemuxForAVPlayer(e.meta.MimeType, e.meta.FileName, e.meta.Layout) {
+					e.remuxing = true
+					go e.runBackgroundRemux()
+				}
 			}
 		}
-	}
-	inf.data = data
-	inf.err = err
-	close(inf.done)
-	e.mu.Unlock()
+		inf.data = data
+		inf.err = err
+		close(inf.done)
+		e.mu.Unlock()
 
-	if err == nil {
-		e.mgr.ram.Put(rKey, data)
+		if err == nil {
+			e.mgr.ram.Put(rKey, data)
+		}
+		return data, err
 	}
-	return data, err
+	return nil, errors.New("chunk fetch retry exhausted")
 }
 
 func (e *Entry) runBackgroundRemux() {

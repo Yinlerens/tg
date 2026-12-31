@@ -36,7 +36,8 @@ public final class TurboTelemetryTracker {
     private let openTime: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
     private var recordedFirstFrame = false
     private var seekStartTime: CFAbsoluteTime?
-    private var ewmaBytesPerSecond: Double = 0.0
+    private var netSamples: [(t: CFAbsoluteTime, bytes: Int)] = []
+    private var cacheSamples: [(t: CFAbsoluteTime, bytes: Int)] = []
 
     public init(engineName: String, fileSize: Int64, duration: Double) {
         self.snapshot.engineName = engineName
@@ -79,14 +80,41 @@ public final class TurboTelemetryTracker {
         self.lock.lock()
         defer { self.lock.unlock() }
         self.snapshot.activeRoute = route
-        guard bytes > 0 && elapsedSeconds > 0.0005 else { return }
-        let sample = Double(bytes) / elapsedSeconds
-        if self.ewmaBytesPerSecond <= 0.0 {
-            self.ewmaBytesPerSecond = sample
-        } else {
-            self.ewmaBytesPerSecond = self.ewmaBytesPerSecond * 0.72 + sample * 0.28
+        guard bytes > 0 else { return }
+        let now = CFAbsoluteTimeGetCurrent()
+        let window: CFAbsoluteTime = 1.5
+        let cutoff = now - window
+
+        switch route {
+        case .koreaVPS, .localMTProto, .secretDirect:
+            self.netSamples.append((now, bytes))
+            self.netSamples.removeAll { $0.t < cutoff }
+        case .l2Disk:
+            self.cacheSamples.append((now, bytes))
+            self.cacheSamples.removeAll { $0.t < cutoff }
+        case .l1RAM:
+            break
         }
-        self.snapshot.throughputMBps = self.ewmaBytesPerSecond / (1024.0 * 1024.0)
+        self.recomputeThroughputLocked(now: now, fallbackElapsed: elapsedSeconds)
+    }
+
+    private func recomputeThroughputLocked(now: CFAbsoluteTime, fallbackElapsed: TimeInterval) {
+        let cutoff = now - 1.8
+        self.netSamples.removeAll { $0.t < cutoff }
+        self.cacheSamples.removeAll { $0.t < cutoff }
+
+        let activeSamples = !self.netSamples.isEmpty ? self.netSamples : self.cacheSamples
+        guard let first = activeSamples.first else {
+            self.snapshot.throughputMBps = 0.0
+            return
+        }
+        var totalBytes = 0
+        for s in activeSamples {
+            totalBytes += s.bytes
+        }
+        // Aggregate multi-connection throughput across all parallel workers over sliding window
+        let span = max(0.35, min(1.8, max(now - first.t, fallbackElapsed)))
+        self.snapshot.throughputMBps = (Double(totalBytes) / span) / (1024.0 * 1024.0)
     }
 
     public func updatePlaybackMetrics(
@@ -99,6 +127,7 @@ public final class TurboTelemetryTracker {
     ) {
         self.lock.lock()
         defer { self.lock.unlock() }
+        self.recomputeThroughputLocked(now: CFAbsoluteTimeGetCurrent(), fallbackElapsed: 0.5)
         self.snapshot.bufferedAheadSeconds = bufferedAhead
         self.snapshot.cachedPercent = cachedPercent
         self.snapshot.actualFPS = fps
@@ -115,7 +144,7 @@ public final class TurboTelemetryTracker {
     public var currentThroughputBytesPerSec: Double {
         self.lock.lock()
         defer { self.lock.unlock() }
-        return self.ewmaBytesPerSecond
+        return self.snapshot.throughputMBps * 1024.0 * 1024.0
     }
 
     public func currentSnapshot() -> TurboTelemetrySnapshot {

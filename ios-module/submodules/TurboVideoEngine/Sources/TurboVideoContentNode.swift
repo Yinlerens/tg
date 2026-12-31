@@ -100,6 +100,8 @@ public final class TurboVideoContentNode: ASDisplayNode, UniversalVideoContentNo
     private var mixWithOthers: Bool
     private var baseRate: Double
     private var seekId: Int = 0
+    private var isSeekInFlight: Bool = false
+    private var seekSequence: UInt64 = 0
     private var didDisplayFirstFrame: Bool = false
     private var didTriggerFullWarmup: Bool = false
     private var pendingStartTimestamp: Double?
@@ -361,7 +363,7 @@ public final class TurboVideoContentNode: ASDisplayNode, UniversalVideoContentNo
             forInterval: CMTime(value: 15, timescale: 100),
             queue: .main
         ) { [weak self] time in
-            guard let self else { return }
+            guard let self, !self.isSeekInFlight else { return }
             let sec = CMTimeGetSeconds(time)
             if sec.isFinite && sec >= 0.0 {
                 self.currentTimestamp = sec
@@ -633,23 +635,37 @@ public final class TurboVideoContentNode: ASDisplayNode, UniversalVideoContentNo
     private func performImmediateSeek(to timestamp: Double) {
         let clamped = max(0.0, min(self.currentDuration > 0.0 ? self.currentDuration : timestamp, timestamp))
         self.currentTimestamp = clamped
+        self.isSeekInFlight = true
+        self.seekSequence &+= 1
+        let seq = self.seekSequence
         self.telemetry.markSeekStarted()
 
-        if self.currentDuration > 0.1 {
-            let ratio = max(0.0, min(1.0, clamped / self.currentDuration))
-            let estimatedOffset = Int64(Double(self.descriptor.totalSize) * ratio)
-            let alignedOffset = (estimatedOffset / Int64(TurboSparseCacheManager.defaultChunkSize)) * Int64(TurboSparseCacheManager.defaultChunkSize)
-            self.cacheEntry.preemptSeek(toByteOffset: alignedOffset)
-        }
+        // Cancel stale background prefetch immediately WITHOUT guessing a wrong linear byte offset!
+        // AVPlayer uses its exact moov stco index to request the real keyframe byte offset within ~5ms,
+        // and TurboSparseCache serves that demand read at highest priority and starts lookahead from there.
+        self.cacheEntry.cancelPrefetchForSeek()
 
+        // Keyframe-tolerant seek (2s tolerance matches stock Telegram AVSEEK_FLAG_BACKWARD) so AVPlayer
+        // jumps straight to the nearest I-frame instead of downloading & decoding a 5–10s GOP!
         let target = CMTime(seconds: clamped, preferredTimescale: 600)
-        let tolerance = CMTime(seconds: 0.05, preferredTimescale: 600)
-        self.player?.seek(to: target, toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] finished in
-            guard let self, finished else { return }
-            DispatchQueue.main.async {
-                self.telemetry.markSeekCompleted()
-                self.syncAVPlayerRate()
+        let tolerance = CMTime(seconds: 2.0, preferredTimescale: 600)
+        if let player = self.player {
+            player.seek(to: target, toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] finished in
+                DispatchQueue.main.async {
+                    guard let self, self.seekSequence == seq else { return }
+                    self.isSeekInFlight = false
+                    if finished {
+                        let sec = CMTimeGetSeconds(player.currentTime())
+                        if sec.isFinite && sec >= 0.0 {
+                            self.currentTimestamp = sec
+                        }
+                    }
+                    self.telemetry.markSeekCompleted()
+                    self.syncAVPlayerRate()
+                }
             }
+        } else {
+            self.isSeekInFlight = false
         }
         #if TURBO_ENABLE_KSPLAYER
         self.ksHostView?.seek(to: clamped)
@@ -832,9 +848,10 @@ public final class TurboVideoContentNode: ASDisplayNode, UniversalVideoContentNo
     public func seek(_ timestamp: Double) {
         assert(Queue.mainQueue().isCurrent())
         self.seekId += 1
+        self.isSeekInFlight = true
         self.currentTimestamp = timestamp
         self.emitStatus(.buffering(initial: false, whilePlaying: self.desiredPlaying, progress: 0.0, display: true))
-        self.hysteresis.debounceSeek(delay: 0.14) { [weak self] in
+        self.hysteresis.debounceSeek(delay: 0.05) { [weak self] in
             self?.performImmediateSeek(to: timestamp)
         }
     }
@@ -858,12 +875,6 @@ public final class TurboVideoContentNode: ASDisplayNode, UniversalVideoContentNo
                 self.performImmediateSeek(to: ts)
             } else {
                 self.pendingStartTimestamp = ts
-                if self.currentDuration > 0.1 {
-                    let ratio = max(0.0, min(1.0, ts / self.currentDuration))
-                    let est = Int64(Double(self.descriptor.totalSize) * ratio)
-                    let aligned = (est / Int64(TurboSparseCacheManager.defaultChunkSize)) * Int64(TurboSparseCacheManager.defaultChunkSize)
-                    self.cacheEntry.preemptSeek(toByteOffset: aligned)
-                }
             }
         case .none, .automatic:
             break

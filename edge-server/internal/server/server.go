@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"tgmedia-edge/internal/cache"
@@ -30,9 +31,11 @@ type Server struct {
 	tgSvc     *telegram.Service
 	startTime time.Time
 
-	prefetchMu     sync.Mutex
-	prefetchCancel context.CancelFunc
-	prefetchSem    chan struct{}
+	prefetchMu         sync.Mutex
+	prefetchCancel     context.CancelFunc
+	prefetchSem        chan struct{}
+	activeStreams       atomic.Int64
+	lastStreamUnixNano atomic.Int64
 
 	benchMu   sync.Mutex
 	benchPath string
@@ -245,9 +248,26 @@ type PrefetchRequest struct {
 	Items           []PrefetchItem `json:"items"`
 }
 
+func (s *Server) cancelBackgroundPrefetch() {
+	s.prefetchMu.Lock()
+	if s.prefetchCancel != nil {
+		s.prefetchCancel()
+		s.prefetchCancel = nil
+	}
+	s.prefetchMu.Unlock()
+}
+
 func (s *Server) handlePrefetch(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	// Never let background channel scrolling prefetch steal Telegram DC bandwidth while a video is actively streaming!
+	if s.activeStreams.Load() > 0 || time.Since(time.Unix(0, s.lastStreamUnixNano.Load())) < 3*time.Second {
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"status": "deferred_for_active_stream",
+			"queued": 0,
+		})
 		return
 	}
 	var req PrefetchRequest
@@ -255,8 +275,8 @@ func (s *Server) handlePrefetch(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid json", http.StatusBadRequest)
 		return
 	}
-	if len(req.Items) > 10 {
-		req.Items = req.Items[:10] // safety cap per batch to stay well inside Telegram rate limits
+	if len(req.Items) > 4 {
+		req.Items = req.Items[:4] // keep channel prefetch focused on top upcoming videos
 	}
 
 	s.prefetchMu.Lock()
@@ -353,6 +373,8 @@ func (s *Server) handleSeek(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"status": "not_found"})
 		return
 	}
+	s.cancelBackgroundPrefetch()
+	s.lastStreamUnixNano.Store(time.Now().UnixNano())
 	entry.PreemptSeek(req.ByteOffset)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":      "preempted",
@@ -461,6 +483,15 @@ func (f *localFileChunkFetcher) FetchChunk(_ context.Context, offset int64, limi
 }
 
 func (s *Server) serveEntryStream(w http.ResponseWriter, r *http.Request, entry *cache.Entry, contentType string) {
+	// Foreground stream immediately preempts background channel prefetch so 100% of DC bandwidth goes to playback/seek!
+	s.cancelBackgroundPrefetch()
+	s.activeStreams.Add(1)
+	s.lastStreamUnixNano.Store(time.Now().UnixNano())
+	defer func() {
+		s.activeStreams.Add(-1)
+		s.lastStreamUnixNano.Store(time.Now().UnixNano())
+	}()
+
 	entry.BeginRead()
 	defer entry.EndRead()
 
@@ -494,10 +525,8 @@ func (s *Server) serveEntryStream(w http.ResponseWriter, r *http.Request, entry 
 		return
 	}
 
-	// Space-for-time: kick off background full-file pull on playback start so subsequent seeks hit SSD!
-	if start == 0 && !entry.IsComplete() {
-		go entry.PrefetchSmartHead(context.Background(), s.cfg.LookaheadBytes, s.cfg.PrefetchFullMaxBytes)
-	}
+	// Bounded lookahead is handled inside entry.ReadAt() (and cancellable on seek),
+	// avoiding uncancellable 64MB background storms that starve seek requests.
 
 	contentLength := end - start + 1
 	flusher, canFlush := w.(http.Flusher)
