@@ -23,6 +23,18 @@ index ef59f08..1457676 100644
  submodules/UndoUI/Sources/UndoOverlayControllerNode.swift
  submodules/WallpaperBackgroundNode/Sources/WallpaperBackgroundNode.swift
  submodules/WallpaperResources/Sources/WallpaperResources.swift
+diff --git a/submodules/Postbox/BUILD b/submodules/Postbox/BUILD
+index 41510a9..f6e92df 100644
+--- a/submodules/Postbox/BUILD
++++ b/submodules/Postbox/BUILD
+@@ -45,6 +45,7 @@ package_group(
+         "//submodules/TelegramUI/Components/TelegramAccountAuxiliaryMethods",
+         "//submodules/TelegramUniversalVideoContent",
+         "//submodules/TemporaryCachedPeerDataManager",
++        "//submodules/TurboVideoEngine",
+     ],
+ )
+ 
 diff --git a/submodules/SettingsUI/BUILD b/submodules/SettingsUI/BUILD
 index 026ef03..ad0b458 100644
 --- a/submodules/SettingsUI/BUILD
