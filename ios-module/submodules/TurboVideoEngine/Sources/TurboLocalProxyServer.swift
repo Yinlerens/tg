@@ -1,20 +1,23 @@
 import Foundation
 import UIKit
-import Network
+import Darwin
 
-/// Zero-dependency Apple Network.framework (`NWListener`) loopback HTTP/1.1 Range server on 127.0.0.1.
-/// Replaces fragile AVAssetResourceLoaderDelegate with rock-solid RFC 7233 206 Partial Content streaming
-/// and automatically recovers across iOS background/foreground/PiP lifecycle transitions.
+/// Battle-tested POSIX BSD IPv4 loopback (`127.0.0.1`) HTTP/1.1 Range server.
+/// Avoids iOS Network.framework `NWListener(requiredInterfaceType: .loopback)` connection bugs
+/// with out-of-process AVPlayer (`mediaserverd`), binds synchronously in <0.1ms without triggering
+/// iOS Local Network Privacy popups, and handles SO_NOSIGPIPE cleanly during rapid AVPlayer seeks.
 public final class TurboLocalProxyServer {
     public static let shared = TurboLocalProxyServer()
 
-    private let queue = DispatchQueue(label: "org.telegram.turboVideo.localProxy", qos: .userInitiated)
+    private let acceptQueue = DispatchQueue(label: "org.telegram.turboVideo.bsdAccept", qos: .userInitiated)
+    private let connQueue = DispatchQueue(label: "org.telegram.turboVideo.bsdConn", qos: .userInitiated, attributes: .concurrent)
     private let lock = NSLock()
-    private var listener: NWListener?
+
+    private var listenFD: Int32 = -1
+    private var acceptSource: DispatchSourceRead?
     private var currentPort: UInt16 = 0
     private let sessionToken: String = UUID().uuidString.replacingOccurrences(of: "-", with: "")
     private var registeredEntries: [String: TurboSparseCacheEntry] = [:]
-    private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
 
     private init() {
         NotificationCenter.default.addObserver(
@@ -26,30 +29,28 @@ public final class TurboLocalProxyServer {
         }
     }
 
-    public func ensureRunning() {
+    public var listeningPort: UInt16 {
         self.lock.lock()
-        let alreadyReady = (self.listener != nil && self.currentPort != 0)
-        self.lock.unlock()
-        if alreadyReady {
-            return
-        }
-        self.startListener()
+        defer { self.lock.unlock() }
+        return self.currentPort
     }
 
-    /// Registers a cache entry and returns the localhost URL ready for AVPlayer / KSPlayer.
+    public func ensureRunning() {
+        self.lock.lock()
+        let alreadyUp = (self.listenFD >= 0 && self.currentPort != 0 && self.acceptSource != nil)
+        self.lock.unlock()
+        if alreadyUp {
+            return
+        }
+        self.startSocketListener()
+    }
+
+    /// Synchronously guarantees 127.0.0.1 listener is bound and returns the localhost URL for AVPlayer.
     public func registerAndBuildURL(entry: TurboSparseCacheEntry, fileExtension: String = "mp4") -> URL? {
         self.ensureRunning()
-
-        // Wait briefly (up to 400ms) for ephemeral port assignment on very first cold call
-        let deadline = CFAbsoluteTimeGetCurrent() + 0.4
-        var port: UInt16 = 0
-        while CFAbsoluteTimeGetCurrent() < deadline {
-            self.lock.lock()
-            port = self.currentPort
-            self.lock.unlock()
-            if port != 0 { break }
-            Thread.sleep(forTimeInterval: 0.005)
-        }
+        self.lock.lock()
+        let port = self.currentPort
+        self.lock.unlock()
         guard port != 0 else { return nil }
 
         let safeID = Data(entry.mediaKey.utf8).base64EncodedString()
@@ -75,72 +76,110 @@ public final class TurboLocalProxyServer {
         self.lock.unlock()
     }
 
-    private func startListener() {
+    private func startSocketListener() {
         self.lock.lock()
-        self.listener?.cancel()
-        self.listener = nil
-        self.currentPort = 0
-        self.lock.unlock()
-
-        let params = NWParameters.tcp
-        params.allowLocalEndpointReuse = true
-        params.requiredInterfaceType = .loopback
-        if let tcp = params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
-            tcp.noDelay = true
+        if let src = self.acceptSource {
+            src.cancel()
+            self.acceptSource = nil
+            self.listenFD = -1
+        } else if self.listenFD >= 0 {
+            Darwin.close(self.listenFD)
+            self.listenFD = -1
         }
+        self.currentPort = 0
 
-        guard let nwListener = try? NWListener(using: params, on: .any) else {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            self.lock.unlock()
             return
         }
 
-        nwListener.stateUpdateHandler = { [weak self, weak nwListener] state in
-            guard let self, let nwListener else { return }
-            switch state {
-            case .ready:
-                if let port = nwListener.port?.rawValue {
-                    self.lock.lock()
-                    self.currentPort = port
-                    self.lock.unlock()
-                }
-            case .failed, .cancelled:
-                self.lock.lock()
-                if self.listener === nwListener {
-                    self.listener = nil
-                    self.currentPort = 0
-                }
-                self.lock.unlock()
-            default:
-                break
+        var yes: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+        let flags = fcntl(fd, F_GETFL, 0)
+        _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = in_port_t(0) // ephemeral port
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+
+        let bindRes = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
-
-        nwListener.newConnectionHandler = { [weak self] conn in
-            self?.handleNewConnection(conn)
+        guard bindRes == 0 else {
+            Darwin.close(fd)
+            self.lock.unlock()
+            return
         }
 
-        self.lock.lock()
-        self.listener = nwListener
-        self.lock.unlock()
-
-        nwListener.start(queue: self.queue)
-    }
-
-    private func handleNewConnection(_ connection: NWConnection) {
-        let id = ObjectIdentifier(connection)
-        self.lock.lock()
-        self.activeConnections[id] = connection
-        self.lock.unlock()
-
-        let session = ProxyConnectionSession(connection: connection, server: self) { [weak self] in
-            self?.lock.lock()
-            self?.activeConnections.removeValue(forKey: id)
-            self?.lock.unlock()
+        guard Darwin.listen(fd, 128) == 0 else {
+            Darwin.close(fd)
+            self.lock.unlock()
+            return
         }
-        session.start(on: self.queue)
+
+        var boundAddr = sockaddr_in()
+        var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let nameRes = withUnsafeMutablePointer(to: &boundAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.getsockname(fd, sockPtr, &boundLen)
+            }
+        }
+        guard nameRes == 0 else {
+            Darwin.close(fd)
+            self.lock.unlock()
+            return
+        }
+
+        let port = UInt16(bigEndian: boundAddr.sin_port)
+        self.listenFD = fd
+        self.currentPort = port
+
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: self.acceptQueue)
+        source.setEventHandler { [weak self] in
+            self?.acceptPendingConnections(listenFD: fd)
+        }
+        source.setCancelHandler {
+            Darwin.close(fd)
+        }
+        self.acceptSource = source
+        self.lock.unlock()
+
+        source.resume()
     }
 
-    fileprivate func resolveEntry(path: String) -> TurboSparseCacheEntry? {
-        // Expected path: /s/<sessionToken>/<safeID>.<ext>
+    private func acceptPendingConnections(listenFD: Int32) {
+        while true {
+            var clientAddr = sockaddr_in()
+            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let clientFD = withUnsafeMutablePointer(to: &clientAddr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                    Darwin.accept(listenFD, sockPtr, &len)
+                }
+            }
+            if clientFD < 0 {
+                break
+            }
+            var yes: Int32 = 1
+            setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+            setsockopt(clientFD, IPPROTO_TCP, TCP_NODELAY, &yes, socklen_t(MemoryLayout<Int32>.size))
+            var rcvTimeout = timeval(tv_sec: 15, tv_usec: 0)
+            setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &rcvTimeout, socklen_t(MemoryLayout<timeval>.size))
+            var sndTimeout = timeval(tv_sec: 30, tv_usec: 0)
+            setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &sndTimeout, socklen_t(MemoryLayout<timeval>.size))
+
+            self.connQueue.async { [weak self] in
+                self?.serveClient(fd: clientFD)
+            }
+        }
+    }
+
+    private func resolveEntry(path: String) -> TurboSparseCacheEntry? {
         let prefix = "/s/\(self.sessionToken)/"
         guard path.hasPrefix(prefix) else { return nil }
         let remainder = String(path.dropFirst(prefix.count))
@@ -149,92 +188,51 @@ public final class TurboLocalProxyServer {
         defer { self.lock.unlock() }
         return self.registeredEntries[safeID]
     }
-}
 
-private final class ProxyConnectionSession {
-    private let connection: NWConnection
-    private unowned let server: TurboLocalProxyServer
-    private let onClosed: () -> Void
-    private var requestBuffer = Data()
-    private var activeReadCancel: TurboCancellable?
-    private var activeEntry: TurboSparseCacheEntry?
-    private var closed = false
-    private let lock = NSLock()
+    private func serveClient(fd: Int32) {
+        defer { Darwin.close(fd) }
 
-    init(connection: NWConnection, server: TurboLocalProxyServer, onClosed: @escaping () -> Void) {
-        self.connection = connection
-        self.server = server
-        self.onClosed = onClosed
-    }
-
-    func start(on queue: DispatchQueue) {
-        self.connection.stateUpdateHandler = { [weak self] state in
-            switch state {
-            case .failed, .cancelled:
-                self?.close()
-            default:
+        // 1. Read HTTP request headers up to \r\n\r\n
+        var headerData = Data()
+        var buf = [UInt8](repeating: 0, count: 4096)
+        let separator = Data("\r\n\r\n".utf8)
+        while headerData.count < 32768 {
+            let n = Darwin.recv(fd, &buf, buf.count, 0)
+            if n <= 0 {
+                return
+            }
+            headerData.append(buf, count: n)
+            if headerData.range(of: separator) != nil {
                 break
             }
         }
-        self.connection.start(queue: queue)
-        self.receiveHeader()
-    }
-
-    private func receiveHeader() {
-        self.connection.receive(minimumIncompleteLength: 1, maximumLength: 16384) { [weak self] data, _, isComplete, error in
-            guard let self else { return }
-            if let error {
-                _ = error
-                self.close()
-                return
-            }
-            if let data {
-                self.requestBuffer.append(data)
-            }
-            if let headerEnd = self.requestBuffer.range(of: Data("\r\n\r\n".utf8)) {
-                let headerData = self.requestBuffer.subdata(in: 0 ..< headerEnd.lowerBound)
-                self.handleHTTPRequest(headerData: headerData)
-                return
-            }
-            if isComplete || self.requestBuffer.count > 32768 {
-                self.close()
-                return
-            }
-            self.receiveHeader()
-        }
-    }
-
-    private func handleHTTPRequest(headerData: Data) {
-        guard let text = String(data: headerData, encoding: .utf8) else {
-            self.sendError(400, "Bad Request")
+        guard let headerEnd = headerData.range(of: separator),
+              let headerText = String(data: headerData.subdata(in: 0 ..< headerEnd.lowerBound), encoding: .utf8) else {
+            Self.writeRaw(fd: fd, text: "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             return
         }
-        let lines = text.components(separatedBy: "\r\n")
-        guard let requestLine = lines.first else {
-            self.sendError(400, "Bad Request")
-            return
-        }
+
+        let lines = headerText.components(separatedBy: "\r\n")
+        guard let requestLine = lines.first else { return }
         let parts = requestLine.split(separator: " ")
-        guard parts.count >= 2 else {
-            self.sendError(400, "Bad Request")
-            return
-        }
+        guard parts.count >= 2 else { return }
+
         let method = String(parts[0]).uppercased()
         let rawPath = String(parts[1]).components(separatedBy: "?").first ?? String(parts[1])
         guard method == "GET" || method == "HEAD" else {
-            self.sendError(405, "Method Not Allowed")
+            Self.writeRaw(fd: fd, text: "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             return
         }
-        guard let entry = self.server.resolveEntry(path: rawPath) else {
-            self.sendError(404, "Not Found")
+        guard let entry = self.resolveEntry(path: rawPath) else {
+            Self.writeRaw(fd: fd, text: "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             return
         }
 
         var rangeHeader: String?
         for line in lines.dropFirst() {
             if let colon = line.firstIndex(of: ":") {
-                let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
-                if name == "range" {
+                let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                if key == "range" {
                     rangeHeader = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
                     break
                 }
@@ -243,98 +241,113 @@ private final class ProxyConnectionSession {
 
         let totalSize = entry.totalSize
         guard let (start, end, isPartial) = Self.parseRange(rangeHeader, totalSize: totalSize) else {
-            self.sendError(416, "Range Not Satisfiable", extraHeaders: "Content-Range: bytes */\(totalSize)\r\n")
+            Self.writeRaw(fd: fd, text: "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(totalSize)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             return
         }
 
         let contentLength = end - start + 1
-        var header = isPartial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n"
-        header += "Content-Type: \(entry.mimeType)\r\n"
-        header += "Accept-Ranges: bytes\r\n"
-        header += "Content-Length: \(contentLength)\r\n"
+        var resp = isPartial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n"
+        resp += "Content-Type: \(entry.mimeType)\r\n"
+        resp += "Accept-Ranges: bytes\r\n"
+        resp += "Content-Length: \(contentLength)\r\n"
         if isPartial {
-            header += "Content-Range: bytes \(start)-\(end)/\(totalSize)\r\n"
+            resp += "Content-Range: bytes \(start)-\(end)/\(totalSize)\r\n"
         }
-        header += "Connection: close\r\n\r\n"
+        resp += "Connection: close\r\n\r\n"
 
-        self.lock.lock()
-        self.activeEntry = entry
-        self.lock.unlock()
-        entry.beginReader()
-
-        self.connection.send(content: Data(header.utf8), completion: .contentProcessed { [weak self] error in
-            guard let self else { return }
-            if error != nil || method == "HEAD" {
-                self.close()
-                return
-            }
-            self.streamBytes(entry: entry, current: start, remaining: contentLength)
-        })
-    }
-
-    private func streamBytes(entry: TurboSparseCacheEntry, current: Int64, remaining: Int64) {
-        self.lock.lock()
-        let isClosed = self.closed
-        self.lock.unlock()
-        if isClosed || remaining <= 0 {
-            self.close()
+        guard Self.writeAll(fd: fd, data: Data(resp.utf8)) else {
+            return
+        }
+        if method == "HEAD" {
             return
         }
 
-        // Stream in 256 KiB slices for low first-byte latency and smooth AVPlayer ingestion
-        let sliceSize = Int(min(remaining, 256 * 1024))
-        let cancel = entry.readSlice(offset: current, length: sliceSize, scheduleLookahead: true) { [weak self] result in
-            guard let self else { return }
-            switch result {
-            case let .success(chunk):
-                if chunk.isEmpty {
-                    self.close()
+        entry.beginReader()
+        defer { entry.endReader() }
+
+        // 2. Stream requested byte range synchronously in 128 KiB slices for instant first-frame delivery
+        var cur = start
+        var remaining = contentLength
+        let isTinyProbe = contentLength <= 2
+
+        while remaining > 0 {
+            let sliceLen = Int(min(remaining, 128 * 1024))
+            let sem = DispatchSemaphore(value: 0)
+            let resLock = NSLock()
+            var sliceResult: Result<Data, Error>?
+
+            let cancelHandle = entry.readSlice(
+                offset: cur,
+                length: sliceLen,
+                scheduleLookahead: !isTinyProbe
+            ) { res in
+                resLock.lock()
+                sliceResult = res
+                resLock.unlock()
+                sem.signal()
+            }
+
+            // Wait up to 35s for chunk while checking periodically if AVPlayer closed the socket
+            let deadline = DispatchTime.now() + .seconds(35)
+            while sem.wait(timeout: .now() + .milliseconds(250)) == .timedOut {
+                if Self.isSocketClosedByPeer(fd: fd) || DispatchTime.now() >= deadline {
+                    cancelHandle.cancel()
                     return
                 }
-                let nextOffset = current + Int64(chunk.count)
-                let nextRemaining = remaining - Int64(chunk.count)
-                self.connection.send(content: chunk, completion: .contentProcessed { [weak self] sendErr in
-                    guard let self else { return }
-                    if sendErr != nil || nextRemaining <= 0 {
-                        self.close()
-                        return
-                    }
-                    self.streamBytes(entry: entry, current: nextOffset, remaining: nextRemaining)
-                })
-            case .failure:
-                self.close()
+            }
+
+            resLock.lock()
+            let finalRes = sliceResult
+            resLock.unlock()
+
+            guard case let .success(chunk) = finalRes, !chunk.isEmpty else {
+                return
+            }
+            guard Self.writeAll(fd: fd, data: chunk) else {
+                return
+            }
+            cur += Int64(chunk.count)
+            remaining -= Int64(chunk.count)
+        }
+    }
+
+    private static func isSocketClosedByPeer(fd: Int32) -> Bool {
+        var pfd = pollfd(fd: fd, events: Int16(POLLIN | POLLHUP | POLLERR), revents: 0)
+        let rc = Darwin.poll(&pfd, 1, 0)
+        if rc > 0 {
+            if (pfd.revents & Int16(POLLHUP | POLLERR | POLLNVAL)) != 0 {
+                return true
+            }
+            if (pfd.revents & Int16(POLLIN)) != 0 {
+                var peekByte: UInt8 = 0
+                let n = Darwin.recv(fd, &peekByte, 1, MSG_PEEK | MSG_DONTWAIT)
+                if n == 0 {
+                    return true
+                }
             }
         }
-
-        self.lock.lock()
-        self.activeReadCancel = cancel
-        self.lock.unlock()
+        return false
     }
 
-    private func sendError(_ code: Int, _ reason: String, extraHeaders: String = "") {
-        let resp = "HTTP/1.1 \(code) \(reason)\r\n\(extraHeaders)Content-Length: 0\r\nConnection: close\r\n\r\n"
-        self.connection.send(content: Data(resp.utf8), completion: .contentProcessed { [weak self] _ in
-            self?.close()
-        })
+    private static func writeRaw(fd: Int32, text: String) {
+        _ = Self.writeAll(fd: fd, data: Data(text.utf8))
     }
 
-    private func close() {
-        self.lock.lock()
-        if self.closed {
-            self.lock.unlock()
-            return
+    private static func writeAll(fd: Int32, data: Data) -> Bool {
+        return data.withUnsafeBytes { rawBuf -> Bool in
+            guard let base = rawBuf.baseAddress else { return true }
+            var sent = 0
+            let total = data.count
+            while sent < total {
+                let n = Darwin.send(fd, base.advanced(by: sent), total - sent, 0)
+                if n <= 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                sent += n
+            }
+            return true
         }
-        self.closed = true
-        let cancel = self.activeReadCancel
-        self.activeReadCancel = nil
-        let entry = self.activeEntry
-        self.activeEntry = nil
-        self.lock.unlock()
-
-        cancel?.cancel()
-        entry?.endReader()
-        self.connection.cancel()
-        self.onClosed()
     }
 
     private static func parseRange(_ header: String?, totalSize: Int64) -> (Int64, Int64, Bool)? {

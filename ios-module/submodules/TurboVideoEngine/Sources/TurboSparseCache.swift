@@ -373,6 +373,7 @@ public final class TurboSparseCacheEntry {
     private weak var telemetry: TurboTelemetryTracker?
     private var inflight: [Int: InflightFetch] = [:]
     private var lookaheadGeneration: UInt64 = 0
+    private var isPrefetchActive: Bool = false
     private var activeReaderCount: Int = 0
     private var lastPersist: CFAbsoluteTime = 0
     private var isClosed = false
@@ -588,6 +589,7 @@ public final class TurboSparseCacheEntry {
     public func preemptSeek(toByteOffset byteOffset: Int64) {
         self.lock.lock()
         self.lookaheadGeneration &+= 1
+        self.isPrefetchActive = false
         let gen = self.lookaheadGeneration
         let up = self.upstream
         self.lock.unlock()
@@ -604,18 +606,17 @@ public final class TurboSparseCacheEntry {
         self.runParallelPrefetch(fromOffset: fromOffset, byteBudget: length, generation: gen)
     }
 
-    /// Probes chunk 0 for MP4 box layout; if tail-moov, concurrently pulls tail 2 MiB + head window.
+    /// Probes chunk 0 first (avoiding starving chunk 0 behind background workers), then pulls tail moov + head window.
     public func smartWarmup(headBytes: Int64, fullMaxBytes: Int64) {
-        if self.totalSize <= fullMaxBytes {
-            self.prefetchWindow(fromOffset: 0, length: self.totalSize)
-            return
-        }
         _ = self.fetchOrReadChunk(index: 0) { [weak self] result in
             guard let self, case .success = result else { return }
-            self.prefetchWindow(fromOffset: Int64(self.chunkSize), length: max(0, headBytes - Int64(self.chunkSize)))
             if self.currentLayout == .tailMoov {
                 let tailLen = min(self.totalSize, Int64(2 * 1024 * 1024))
                 self.prefetchWindow(fromOffset: max(0, self.totalSize - tailLen), length: tailLen)
+            }
+            let targetBytes: Int64 = (self.totalSize <= fullMaxBytes) ? self.totalSize : headBytes
+            if targetBytes > Int64(self.chunkSize) {
+                self.prefetchWindow(fromOffset: Int64(self.chunkSize), length: targetBytes - Int64(self.chunkSize))
             }
         }
     }
@@ -623,11 +624,19 @@ public final class TurboSparseCacheEntry {
     private func triggerParallelLookahead(fromOffset: Int64) {
         guard fromOffset < self.totalSize else { return }
         self.lock.lock()
+        if self.isPrefetchActive {
+            self.lock.unlock()
+            return
+        }
         let gen = self.lookaheadGeneration
         self.lock.unlock()
-        let budget: Int64 = TurboVideoConfigStore.shared.current.enableWifiFullPreload
-            ? min(self.totalSize - fromOffset, 64 * 1024 * 1024)
-            : min(self.totalSize - fromOffset, 16 * 1024 * 1024)
+
+        // Use larger lookahead when Korea VPS edge is active; keep moderate window on local MTProto to avoid starving playhead
+        let edgeReady = TurboVideoConfigStore.shared.isEdgeConfigured
+        let windowSize: Int64 = edgeReady
+            ? (TurboVideoConfigStore.shared.current.enableWifiFullPreload ? 32 * 1024 * 1024 : 16 * 1024 * 1024)
+            : 8 * 1024 * 1024
+        let budget = min(self.totalSize - fromOffset, windowSize)
         self.runParallelPrefetch(fromOffset: fromOffset, byteBudget: budget, generation: gen)
     }
 
@@ -645,26 +654,50 @@ public final class TurboSparseCacheEntry {
                 missing.append(idx)
             }
         }
+        if missing.isEmpty {
+            self.lock.unlock()
+            return
+        }
+        self.isPrefetchActive = true
         self.lock.unlock()
-        guard !missing.isEmpty else { return }
 
-        let parallelism = TurboVideoConfigStore.shared.current.parallelRangeConnections
-        let workerCount = max(1, min(parallelism, missing.count))
+        let edgeReady = TurboVideoConfigStore.shared.isEdgeConfigured
+        let maxWorkers = edgeReady ? TurboVideoConfigStore.shared.current.parallelRangeConnections : 2
+        let workerCount = max(1, min(maxWorkers, missing.count))
         let queueLock = NSLock()
         var cursor = 0
+        var remainingWorkers = workerCount
 
         for _ in 0 ..< workerCount {
             self.manager.ioQueue.async { [weak self] in
+                func finishWorker() {
+                    guard let self else { return }
+                    queueLock.lock()
+                    remainingWorkers -= 1
+                    let allDone = (remainingWorkers == 0)
+                    queueLock.unlock()
+                    if allDone {
+                        self.lock.lock()
+                        if self.lookaheadGeneration == generation {
+                            self.isPrefetchActive = false
+                        }
+                        self.lock.unlock()
+                    }
+                }
                 func pumpNext() {
                     guard let self else { return }
                     self.lock.lock()
                     let stale = self.isClosed || self.lookaheadGeneration != generation
                     self.lock.unlock()
-                    if stale { return }
+                    if stale {
+                        finishWorker()
+                        return
+                    }
 
                     queueLock.lock()
                     guard cursor < missing.count else {
                         queueLock.unlock()
+                        finishWorker()
                         return
                     }
                     let idx = missing[cursor]

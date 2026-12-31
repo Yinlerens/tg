@@ -21,11 +21,13 @@ private final class TurboPlayerLayerHostNode: ASDisplayNode {
     init(player: AVPlayer, captureProtected: Bool) {
         let layer = AVPlayerLayer(player: player)
         layer.videoGravity = .resizeAspect
+        layer.backgroundColor = UIColor.clear.cgColor
         if captureProtected {
             setLayerDisableScreenshots(layer, true)
         }
         self.avPlayerLayer = layer
         super.init()
+        self.backgroundColor = .clear
         self.setLayerBlock {
             return layer
         }
@@ -33,7 +35,7 @@ private final class TurboPlayerLayerHostNode: ASDisplayNode {
 }
 
 /// Drop-in high-performance replacement for NativeVideoContentNode / HLSVideoNativeContentNode.
-/// Uses L1 RAM + L2 Sparse Disk Cache -> NWListener loopback proxy -> AVPlayer (Hardware HW / HDR / ProMotion / Native PiP),
+/// Uses L1 RAM + L2 Sparse Disk Cache -> BSD 127.0.0.1 loopback proxy -> AVPlayer (Hardware HW / HDR / ProMotion / Native PiP),
 /// with optional KSPlayer fallback for offline exotic containers/codecs and circuit-breaking Korea VPS + Local MTProto upstream.
 public final class TurboVideoContentNode: ASDisplayNode, UniversalVideoContentNode, AVPictureInPictureControllerDelegate {
     private let context: AccountContext
@@ -42,7 +44,6 @@ public final class TurboVideoContentNode: ASDisplayNode, UniversalVideoContentNo
     private let descriptor: TurboMediaDescriptor
     private let loopVideo: Bool
     private let captureProtected: Bool
-    private let isFullscreenPreferred: Bool
     private let hasSentFramesCallback: (() -> Void)?
 
     private let upstream: TurboHybridUpstream
@@ -84,7 +85,6 @@ public final class TurboVideoContentNode: ASDisplayNode, UniversalVideoContentNo
 
     private let playbackCompletedListeners = Bag<() -> Void>()
     private let audioSessionDisposable = MetaDisposable()
-    private let hudRefreshDisposable = MetaDisposable()
     private var hasAudioSession = false
 
     private var intrinsicDimensions: CGSize
@@ -101,12 +101,15 @@ public final class TurboVideoContentNode: ASDisplayNode, UniversalVideoContentNo
     private var currentTimestamp: Double = 0.0
     private var currentDuration: Double
     private var localProxyURL: URL?
+    private var lastErrorNote: String?
 
     private var periodicTimeObserver: Any?
     private var itemStatusObs: NSKeyValueObservation?
     private var itemLoadedRangesObs: NSKeyValueObservation?
+    private var playerTimeControlObs: NSKeyValueObservation?
     private var layerReadyForDisplayObs: NSKeyValueObservation?
     private var endObserver: NSObjectProtocol?
+    private var stalledObserver: NSObjectProtocol?
     private var foregroundObserver: NSObjectProtocol?
     private var hudTimer: Foundation.Timer?
     private var isHoldingFullscreenQuota = false
@@ -162,7 +165,6 @@ public final class TurboVideoContentNode: ASDisplayNode, UniversalVideoContentNo
         self.descriptor = descriptor
         self.loopVideo = loopVideo
         self.captureProtected = captureProtected
-        self.isFullscreenPreferred = enableSound && !loopVideo
         self.hasSentFramesCallback = hasSentFramesToDisplay
 
         self.upstream = upstream
@@ -226,11 +228,11 @@ public final class TurboVideoContentNode: ASDisplayNode, UniversalVideoContentNo
         )
         self._status.set(self.statusValue)
 
-        // Immediately start space-for-time warmup (head + tail moov probe + full pull for <=64MB)
-        let fullMax: Int64 = TurboVideoConfigStore.shared.current.enableWifiFullPreload
+        // Warm chunk 0 first (and tail moov if needed) without starving AVPlayer's initial probe
+        let fullMax: Int64 = (TurboVideoConfigStore.shared.isEdgeConfigured && TurboVideoConfigStore.shared.current.enableWifiFullPreload)
             ? 64 * 1024 * 1024
-            : 16 * 1024 * 1024
-        cacheEntry.smartWarmup(headBytes: 8 * 1024 * 1024, fullMaxBytes: fullMax)
+            : 12 * 1024 * 1024
+        cacheEntry.smartWarmup(headBytes: 6 * 1024 * 1024, fullMaxBytes: fullMax)
 
         // Setup chosen engine
         #if TURBO_ENABLE_KSPLAYER
@@ -262,8 +264,6 @@ public final class TurboVideoContentNode: ASDisplayNode, UniversalVideoContentNo
         self.hysteresis.cancelPendingSeek()
         if self.isHoldingFullscreenQuota {
             TurboInlineQuotaManager.shared.endFullscreenSession()
-        } else {
-            TurboInlineQuotaManager.shared.releaseInlineSlot(owner: self)
         }
         if let observer = self.periodicTimeObserver {
             self.player?.removeTimeObserver(observer)
@@ -271,14 +271,17 @@ public final class TurboVideoContentNode: ASDisplayNode, UniversalVideoContentNo
         if let endObserver = self.endObserver {
             NotificationCenter.default.removeObserver(endObserver)
         }
+        if let stalledObserver = self.stalledObserver {
+            NotificationCenter.default.removeObserver(stalledObserver)
+        }
         if let fg = self.foregroundObserver {
             NotificationCenter.default.removeObserver(fg)
         }
         self.itemStatusObs?.invalidate()
         self.itemLoadedRangesObs?.invalidate()
+        self.playerTimeControlObs?.invalidate()
         self.layerReadyForDisplayObs?.invalidate()
         self.audioSessionDisposable.dispose()
-        self.hudRefreshDisposable.dispose()
         self.player?.pause()
         self.player?.replaceCurrentItem(with: nil)
         #if TURBO_ENABLE_KSPLAYER
@@ -292,16 +295,18 @@ public final class TurboVideoContentNode: ASDisplayNode, UniversalVideoContentNo
     private func setupAVPlayer(url: URL, startTimestamp: Double?) {
         let asset = AVURLAsset(url: url)
         let item = AVPlayerItem(asset: asset)
-        item.preferredForwardBufferDuration = 20.0
-        item.canUseNetworkResourcesForLiveStreamingWhilePaused = true
+        item.preferredForwardBufferDuration = 12.0
 
         let player = AVPlayer(playerItem: item)
-        player.automaticallyWaitsToMinimizeStalling = false
+        // Let AVPlayer pull progressive MP4 bytes actively instead of deadlocking paused at t=0
+        player.automaticallyWaitsToMinimizeStalling = true
         player.actionAtItemEnd = .none
         player.isMuted = !self.isSoundEnabled || self.isSoundMuted
 
+        // CRITICAL: Keep playerLayerNode visible (clear bg over imageNode) so iOS CoreAnimation
+        // composites frames immediately and triggers isReadyForDisplay without deadlocking!
         let hostNode = TurboPlayerLayerHostNode(player: player, captureProtected: self.captureProtected)
-        hostNode.isHidden = true
+        hostNode.isHidden = false
         self.addSubnode(hostNode)
 
         self.player = player
@@ -324,22 +329,37 @@ public final class TurboVideoContentNode: ASDisplayNode, UniversalVideoContentNo
         self.itemStatusObs = item.observe(\.status, options: [.new]) { [weak self] item, _ in
             guard let self else { return }
             DispatchQueue.main.async {
-                if item.status == .readyToPlay {
+                switch item.status {
+                case .readyToPlay:
                     let dur = CMTimeGetSeconds(item.duration)
                     if dur.isFinite && dur > 0.0 {
                         self.currentDuration = dur
                     }
+                    self.lastErrorNote = nil
                     if let start = startTimestamp, start > 0.0 && !self.didDisplayFirstFrame {
                         self.performImmediateSeek(to: start)
                     }
-                    self.evaluateBufferingAndDrivePlayback()
+                    self.syncAVPlayerRate()
+                case .failed:
+                    self.lastErrorNote = item.error?.localizedDescription ?? "AVPlayerItem failed"
+                    self.syncPublishedStatus()
+                case .unknown:
+                    break
+                @unknown default:
+                    break
                 }
+            }
+        }
+
+        self.playerTimeControlObs = player.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
+            DispatchQueue.main.async {
+                self?.syncPublishedStatus()
             }
         }
 
         self.itemLoadedRangesObs = item.observe(\.loadedTimeRanges, options: [.new]) { [weak self] _, _ in
             DispatchQueue.main.async {
-                self?.evaluateBufferingAndDrivePlayback()
+                self?.syncPublishedStatus()
             }
         }
 
@@ -351,6 +371,16 @@ public final class TurboVideoContentNode: ASDisplayNode, UniversalVideoContentNo
             self?.handlePlaybackReachedEnd()
         }
 
+        self.stalledObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemPlaybackStalled,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.telemetry.recordRebuffer()
+            self.syncPublishedStatus()
+        }
+
         self.periodicTimeObserver = player.addPeriodicTimeObserver(
             forInterval: CMTime(value: 1, timescale: 10),
             queue: .main
@@ -359,8 +389,11 @@ public final class TurboVideoContentNode: ASDisplayNode, UniversalVideoContentNo
             let sec = CMTimeGetSeconds(time)
             if sec.isFinite && sec >= 0.0 {
                 self.currentTimestamp = sec
+                if sec > 0.05 && !self.didDisplayFirstFrame {
+                    self.markFirstFrameReady()
+                }
             }
-            self.evaluateBufferingAndDrivePlayback()
+            self.syncPublishedStatus()
         }
     }
 
@@ -369,14 +402,13 @@ public final class TurboVideoContentNode: ASDisplayNode, UniversalVideoContentNo
         let host = TurboKSPlayerHostView(url: url, muted: !self.isSoundEnabled || self.isSoundMuted, rate: Float(self.baseRate))
         host.delegate = self
         let node = ASDisplayNode(viewBlock: { return host })
-        node.isHidden = true
         self.addSubnode(node)
         self.ksHostView = host
         self.ksWrapperNode = node
     }
     #endif
 
-    // MARK: - Hysteresis Buffer Evaluation & Driving
+    // MARK: - Playback State Synchronization
 
     private func computeBufferedAheadSeconds() -> Double {
         guard let item = self.playerItem else { return 0.0 }
@@ -385,60 +417,62 @@ public final class TurboVideoContentNode: ASDisplayNode, UniversalVideoContentNo
             let r = val.timeRangeValue
             let s = CMTimeGetSeconds(r.start)
             let e = s + CMTimeGetSeconds(r.duration)
-            if now >= s - 0.15 && now <= e {
+            if now >= s - 0.25 && now <= e {
                 return max(0.0, e - now)
             }
         }
         return 0.0
     }
 
-    private func evaluateBufferingAndDrivePlayback() {
-        let ahead = self.computeBufferedAheadSeconds()
-        let remaining = max(0.0, self.currentDuration - self.currentTimestamp)
-        let cachedPct = self.cacheEntry.cachedPercent
-        let bitrateBps: Double = self.currentDuration > 0.1
-            ? (Double(self.descriptor.totalSize) / self.currentDuration)
-            : 0.0
+    private func syncAVPlayerRate() {
+        guard let p = self.player else { return }
+        if self.desiredPlaying {
+            let targetRate = Float(self.baseRate)
+            if p.timeControlStatus == .paused || p.rate == 0.0 {
+                p.rate = targetRate
+            }
+        } else {
+            if p.rate != 0.0 {
+                p.pause()
+            }
+        }
+        self.syncPublishedStatus()
+    }
 
-        let decision = self.hysteresis.evaluate(
-            bufferedAheadSeconds: ahead,
-            remainingDurationSeconds: remaining,
-            cachedPercent: cachedPct,
-            measuredThroughputBps: self.telemetry.currentThroughputBytesPerSec,
-            estimatedBitrateBps: bitrateBps
-        )
-
+    private func syncPublishedStatus() {
+        guard let p = self.player else { return }
         let playbackStatus: MediaPlayerPlaybackStatus
         if !self.desiredPlaying {
-            self.player?.pause()
             playbackStatus = .paused
         } else {
-            switch decision {
-            case .keepPlaying:
-                if let p = self.player, p.rate == 0.0 {
-                    p.rate = Float(self.baseRate)
-                }
-                playbackStatus = .playing
-            case .resumeNow:
-                if let p = self.player, p.rate == 0.0 {
-                    p.rate = Float(self.baseRate)
-                }
+            switch p.timeControlStatus {
+            case .playing:
                 self.telemetry.markSeekCompleted()
                 playbackStatus = .playing
-            case let .holdForBuffer(progress):
-                if let p = self.player, p.rate != 0.0 {
-                    p.pause()
-                    self.telemetry.recordRebuffer()
+            case .waitingToPlayAtSpecifiedRate:
+                let ahead = self.computeBufferedAheadSeconds()
+                let progress = Float(max(0.0, min(0.95, ahead / 2.0)))
+                playbackStatus = .buffering(
+                    initial: !self.didDisplayFirstFrame,
+                    whilePlaying: true,
+                    progress: progress,
+                    display: true
+                )
+            case .paused:
+                // Kick AVPlayer if desiredPlaying is true but rate dropped to 0
+                if self.playerItem?.status != .failed {
+                    p.rate = Float(self.baseRate)
                 }
                 playbackStatus = .buffering(
                     initial: !self.didDisplayFirstFrame,
                     whilePlaying: true,
-                    progress: Float(progress),
+                    progress: 0.0,
                     display: true
                 )
+            @unknown default:
+                playbackStatus = .playing
             }
         }
-
         self.emitStatus(playbackStatus)
     }
 
@@ -459,10 +493,6 @@ public final class TurboVideoContentNode: ASDisplayNode, UniversalVideoContentNo
     private func markFirstFrameReady() {
         guard !self.didDisplayFirstFrame else { return }
         self.didDisplayFirstFrame = true
-        self.playerLayerNode?.isHidden = false
-        #if TURBO_ENABLE_KSPLAYER
-        self.ksWrapperNode?.isHidden = false
-        #endif
         self.telemetry.markFirstFrameDisplayed()
         self.hasSentFramesCallback?()
         self._ready.set(.single(Void()))
@@ -488,7 +518,6 @@ public final class TurboVideoContentNode: ASDisplayNode, UniversalVideoContentNo
 
     private func handleForegroundRecovery() {
         TurboLocalProxyServer.shared.ensureRunning()
-        // If AVPlayer failed while suspended in background, rebuild item seamlessly at current timestamp
         if let item = self.playerItem, item.status == .failed {
             let ext = (self.descriptor.fileName as NSString).pathExtension
             if let freshURL = TurboLocalProxyServer.shared.registerAndBuildURL(entry: self.cacheEntry, fileExtension: ext) {
@@ -496,7 +525,7 @@ public final class TurboVideoContentNode: ASDisplayNode, UniversalVideoContentNo
                 let resumeAt = self.currentTimestamp
                 let wasPlaying = self.desiredPlaying
                 let newItem = AVPlayerItem(asset: AVURLAsset(url: freshURL))
-                newItem.preferredForwardBufferDuration = 20.0
+                newItem.preferredForwardBufferDuration = 12.0
                 self.playerItem = newItem
                 self.player?.replaceCurrentItem(with: newItem)
                 self.performImmediateSeek(to: resumeAt)
@@ -510,7 +539,7 @@ public final class TurboVideoContentNode: ASDisplayNode, UniversalVideoContentNo
     private func startHUDRefreshTimer() {
         self.hudTimer = Foundation.Timer.scheduledTimer(withTimeInterval: 0.3, repeats: true) { [weak self] _ in
             guard let self else { return }
-            let show = TurboVideoConfigStore.shared.current.showDebugHUD && self.isFullscreenPreferred
+            let show = TurboVideoConfigStore.shared.current.showDebugHUD && self.validLayoutSize.height >= 200.0
             self.debugHUDNode.isHidden = !show
             guard show else { return }
 
@@ -522,12 +551,20 @@ public final class TurboVideoContentNode: ASDisplayNode, UniversalVideoContentNo
             if let videoTrack = self.playerItem?.tracks.first(where: { $0.assetTrack?.mediaType == .video }) {
                 fps = Double(videoTrack.currentVideoFrameRate)
             }
+            let statusNote: String
+            if let err = self.lastErrorNote {
+                statusNote = "ERR:\(err.prefix(24))"
+            } else if !TurboVideoConfigStore.shared.isEdgeConfigured {
+                statusNote = "\(self.cacheEntry.currentLayout.rawValue)(无VPS)"
+            } else {
+                statusNote = "\(self.cacheEntry.currentLayout.rawValue):\(TurboLocalProxyServer.shared.listeningPort)"
+            }
             self.telemetry.updatePlaybackMetrics(
                 bufferedAhead: self.computeBufferedAheadSeconds(),
                 cachedPercent: self.cacheEntry.cachedPercent,
                 fps: fps,
                 droppedFrames: dropped,
-                fastStartStatus: self.cacheEntry.currentLayout.rawValue
+                fastStartStatus: statusNote
             )
             self.debugHUDNode.update(snapshot: self.telemetry.currentSnapshot(), containerSize: self.validLayoutSize)
         }
@@ -536,10 +573,8 @@ public final class TurboVideoContentNode: ASDisplayNode, UniversalVideoContentNo
     private func performImmediateSeek(to timestamp: Double) {
         let clamped = max(0.0, min(self.currentDuration > 0.0 ? self.currentDuration : timestamp, timestamp))
         self.currentTimestamp = clamped
-        self.hysteresis.noteSeekInitiated()
         self.telemetry.markSeekStarted()
 
-        // Estimate target byte offset and immediately preempt upstream workers!
         if self.currentDuration > 0.1 {
             let ratio = max(0.0, min(1.0, clamped / self.currentDuration))
             let estimatedOffset = Int64(Double(self.descriptor.totalSize) * ratio)
@@ -553,7 +588,7 @@ public final class TurboVideoContentNode: ASDisplayNode, UniversalVideoContentNo
             guard let self, finished else { return }
             DispatchQueue.main.async {
                 self.telemetry.markSeekCompleted()
-                self.evaluateBufferingAndDrivePlayback()
+                self.syncAVPlayerRate()
             }
         }
         #if TURBO_ENABLE_KSPLAYER
@@ -607,37 +642,35 @@ public final class TurboVideoContentNode: ASDisplayNode, UniversalVideoContentNo
 
         if let playerLayerNode = self.playerLayerNode {
             transition.updateFrame(node: playerLayerNode, frame: bounds)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            playerLayerNode.avPlayerLayer.frame = bounds
+            CATransaction.commit()
         }
         #if TURBO_ENABLE_KSPLAYER
         if let ksNode = self.ksWrapperNode {
             transition.updateFrame(node: ksNode, frame: bounds)
         }
         #endif
-        if !self.debugHUDNode.isHidden {
+        if TurboVideoConfigStore.shared.current.showDebugHUD && size.height >= 200.0 {
+            self.debugHUDNode.isHidden = false
             self.debugHUDNode.update(snapshot: self.telemetry.currentSnapshot(), containerSize: size)
+        } else {
+            self.debugHUDNode.isHidden = true
         }
     }
 
     public func play() {
         assert(Queue.mainQueue().isCurrent())
-        if self.isFullscreenPreferred {
-            if !self.isHoldingFullscreenQuota {
-                self.isHoldingFullscreenQuota = true
-                TurboInlineQuotaManager.shared.beginFullscreenSession()
-            }
-        } else {
-            let allowed = TurboInlineQuotaManager.shared.acquireInlineSlot(owner: self) { [weak self] in
-                self?.pause()
-            }
-            if !allowed {
-                return
-            }
+        if self.validLayoutSize.height >= 200.0 && !self.isHoldingFullscreenQuota {
+            self.isHoldingFullscreenQuota = true
+            TurboInlineQuotaManager.shared.beginFullscreenSession()
         }
 
         self.desiredPlaying = true
         self.activateAudioSessionIfNeeded { [weak self] in
             guard let self, self.desiredPlaying else { return }
-            self.evaluateBufferingAndDrivePlayback()
+            self.syncAVPlayerRate()
             #if TURBO_ENABLE_KSPLAYER
             self.ksHostView?.play()
             #endif
@@ -651,9 +684,6 @@ public final class TurboVideoContentNode: ASDisplayNode, UniversalVideoContentNo
         #if TURBO_ENABLE_KSPLAYER
         self.ksHostView?.pause()
         #endif
-        if !self.isFullscreenPreferred {
-            TurboInlineQuotaManager.shared.releaseInlineSlot(owner: self)
-        }
         self.emitStatus(.paused)
     }
 
@@ -674,7 +704,9 @@ public final class TurboVideoContentNode: ASDisplayNode, UniversalVideoContentNo
         self.ksHostView?.setMuted(!value || self.isSoundMuted)
         #endif
         if value && self.desiredPlaying {
-            self.activateAudioSessionIfNeeded {}
+            self.activateAudioSessionIfNeeded { [weak self] in
+                self?.syncAVPlayerRate()
+            }
         }
         self.emitStatus(self.statusValue.status)
     }
@@ -721,7 +753,9 @@ public final class TurboVideoContentNode: ASDisplayNode, UniversalVideoContentNo
         self.isAmbientSound = isAmbient
         self.hasAudioSession = false
         if self.desiredPlaying {
-            self.activateAudioSessionIfNeeded {}
+            self.activateAudioSessionIfNeeded { [weak self] in
+                self?.syncAVPlayerRate()
+            }
         }
     }
 
