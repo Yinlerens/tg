@@ -377,6 +377,7 @@ type Entry struct {
 	inflight         map[int]*inflightChunk
 	dirtyMeta        bool
 	remuxing         bool
+	tailPrefetched   bool
 	closed           bool
 	seekCancel       context.CancelFunc
 	lookaheadGen     uint64
@@ -882,6 +883,26 @@ func (e *Entry) getChunk(ctx context.Context, idx int, isBackground bool) ([]byt
 				e.meta.LastAccessUnix = time.Now().Unix()
 				if idx == 0 && e.meta.Layout == mp4.LayoutUnknown {
 					e.meta.Layout = mp4.InspectHeader(data)
+				}
+				// Zero-delay tail_moov speculative push: the instant chunk 0 reveals mdat-before-moov,
+				// pull the tail 2-6 MiB into VPS RAM in parallel so AVPlayer's tail probe hits RAM in 0ms!
+				if idx == 0 && e.meta.Layout == mp4.LayoutTailMoov && !e.tailPrefetched {
+					e.tailPrefetched = true
+					tailBytes := int64(2 * 1024 * 1024)
+					if e.meta.TotalSize > 256*1024*1024 {
+						tailBytes = 6 * 1024 * 1024
+					}
+					tailStart := e.meta.TotalSize - tailBytes
+					if tailStart < int64(e.chunkSize) {
+						tailStart = int64(e.chunkSize)
+					}
+					if tailStart < e.meta.TotalSize {
+						go func(start, length int64) {
+							tCtx, tCancel := context.WithTimeout(context.Background(), 25*time.Second)
+							defer tCancel()
+							e.prefetchRangeInternal(tCtx, start, length, 3)
+						}(tailStart, e.meta.TotalSize-tailStart)
+					}
 				}
 				complete := e.isCompleteLocked()
 				if complete || time.Since(e.lastPersist) > 2*time.Second {

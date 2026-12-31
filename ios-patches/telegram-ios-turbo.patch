@@ -1,3 +1,58 @@
+diff --git a/submodules/GalleryUI/BUILD b/submodules/GalleryUI/BUILD
+index 366b248..3e44ad1 100644
+--- a/submodules/GalleryUI/BUILD
++++ b/submodules/GalleryUI/BUILD
+@@ -22,6 +22,7 @@ swift_library(
+         "//submodules/TextFormat:TextFormat",
+         "//submodules/AccountContext:AccountContext",
+         "//submodules/TelegramUniversalVideoContent:TelegramUniversalVideoContent",
++        "//submodules/TurboVideoEngine:TurboVideoEngine",
+         "//submodules/WebsiteType:WebsiteType",
+         "//submodules/ScreenCaptureDetection:ScreenCaptureDetection",
+         "//submodules/OpenInExternalAppUI:OpenInExternalAppUI",
+diff --git a/submodules/GalleryUI/Sources/Items/UniversalVideoGalleryItem.swift b/submodules/GalleryUI/Sources/Items/UniversalVideoGalleryItem.swift
+index 57ba58c..4402c5f 100644
+--- a/submodules/GalleryUI/Sources/Items/UniversalVideoGalleryItem.swift
++++ b/submodules/GalleryUI/Sources/Items/UniversalVideoGalleryItem.swift
+@@ -10,6 +10,7 @@ import UniversalMediaPlayer
+ import AccountContext
+ import RadialStatusNode
+ import TelegramUniversalVideoContent
++import TurboVideoEngine
+ import PresentationDataUtils
+ import OverlayStatusController
+ import StickerPackPreviewUI
+@@ -1448,7 +1449,11 @@ final class UniversalVideoGalleryItemNode: ZoomableContentGalleryItemNode {
+             var isAdaptive = false
+             if let content = item.content as? NativeVideoContent {
+                 isAnimated = content.fileReference.media.isAnimated
+-                self.videoFramePreview = MediaPlayerFramePreview(postbox: item.context.account.postbox, userLocation: content.userLocation, userContentType: .video, fileReference: content.fileReference)
++                if let turboPreview = TurboVideoRouter.makeFramePreviewIfEligible(postbox: item.context.account.postbox, userLocation: content.userLocation, fileReference: content.fileReference) {
++                    self.videoFramePreview = turboPreview
++                } else {
++                    self.videoFramePreview = MediaPlayerFramePreview(postbox: item.context.account.postbox, userLocation: content.userLocation, userContentType: .video, fileReference: content.fileReference)
++                }
+                 if case let .message(message, _) = item.contentInfo, let _ = message.effectiveMedia.first(where: { $0 is TelegramMediaImage }) {
+                     self.isLivePhoto = true
+                     disablePlayerControls = true
+@@ -1500,6 +1505,8 @@ final class UniversalVideoGalleryItemNode: ZoomableContentGalleryItemNode {
+                                 fileMap: selectedThumbnails.fileMap
+                             )
+                         }
++                    } else if let turboPreview = TurboVideoRouter.makeFramePreviewIfEligible(postbox: item.context.account.postbox, userLocation: content.userLocation, fileReference: content.fileReference) {
++                        self.videoFramePreview = turboPreview
+                     } else {
+                         var alternativeQualities: [(playlist: FileMediaReference, dataFile: FileMediaReference)] = []
+                         for (otherQuality, otherPlaylistFile) in qualitySet.playlistFiles {
+@@ -1516,6 +1523,8 @@ final class UniversalVideoGalleryItemNode: ZoomableContentGalleryItemNode {
+                             alternativeQualities: alternativeQualities
+                         )
+                     }
++                } else if let turboPreview = TurboVideoRouter.makeFramePreviewIfEligible(postbox: item.context.account.postbox, userLocation: content.userLocation, fileReference: content.fileReference) {
++                    self.videoFramePreview = turboPreview
+                 }
+             }
+             
 diff --git a/submodules/Postbox/AllowedImporters.txt b/submodules/Postbox/AllowedImporters.txt
 index 7bcf2a9..e020e3a 100644
 --- a/submodules/Postbox/AllowedImporters.txt

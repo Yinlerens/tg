@@ -103,6 +103,7 @@ public final class TurboVideoContentNode: ASDisplayNode, UniversalVideoContentNo
     private var isSeekInFlight: Bool = false
     private var seekSequence: UInt64 = 0
     private var didDisplayFirstFrame: Bool = false
+    private var didKickImmediatePlayback: Bool = false
     private var didTriggerFullWarmup: Bool = false
     private var pendingStartTimestamp: Double?
     private var actionAtEnd: MediaPlayerPlayOnceWithSoundActionAtEnd = .stop
@@ -417,7 +418,9 @@ public final class TurboVideoContentNode: ASDisplayNode, UniversalVideoContentNo
 
         self.itemLoadedRangesObs = item.observe(\.loadedTimeRanges, options: [.new]) { [weak self] _, _ in
             DispatchQueue.main.async {
-                self?.syncPublishedStatus()
+                guard let self else { return }
+                self.kickImmediatePlaybackIfReady()
+                self.syncPublishedStatus()
             }
         }
 
@@ -480,10 +483,38 @@ public final class TurboVideoContentNode: ASDisplayNode, UniversalVideoContentNo
         return 0.0
     }
 
+    /// Cuts cold-start and post-seek TTFF by kicking out the very first decoded frame once >= 0.50s is ready,
+    /// instead of waiting for AVPlayer's conservative 3-5s stall cushion, while keeping stall protection active.
+    private func kickImmediatePlaybackIfReady() {
+        guard self.desiredPlaying,
+              !self.isSeekInFlight,
+              !self.didKickImmediatePlayback,
+              let p = self.player,
+              let item = self.playerItem,
+              item.status == .readyToPlay else {
+            return
+        }
+        // Only kick when audio session is already active (or muted playback)
+        if self.isSoundEnabled && !self.isSoundMuted && !self.hasAudioSession {
+            return
+        }
+        let ahead = self.computeBufferedAheadSeconds()
+        if ahead >= 0.50 || item.isPlaybackLikelyToKeepUp || self.cacheEntry.cachedPercent >= 95.0 {
+            self.didKickImmediatePlayback = true
+            let targetRate = Float(self.baseRate)
+            if p.timeControlStatus != .playing {
+                p.playImmediately(atRate: targetRate)
+            }
+        }
+    }
+
     private func syncAVPlayerRate() {
         guard let p = self.player else { return }
         if self.desiredPlaying {
             let targetRate = Float(self.baseRate)
+            if !self.didKickImmediatePlayback {
+                self.kickImmediatePlaybackIfReady()
+            }
             if p.timeControlStatus == .paused || p.rate == 0.0 {
                 p.rate = targetRate
             }
@@ -583,6 +614,7 @@ public final class TurboVideoContentNode: ASDisplayNode, UniversalVideoContentNo
                 let newItem = AVPlayerItem(asset: AVURLAsset(url: registered.url))
                 newItem.preferredForwardBufferDuration = 12.0
                 self.playerItem = newItem
+                self.didKickImmediatePlayback = false
                 self.pendingStartTimestamp = resumeAt > 0.25 ? resumeAt : nil
                 self.attachItemObservers(item: newItem)
                 self.player?.replaceCurrentItem(with: newItem)
@@ -654,6 +686,7 @@ public final class TurboVideoContentNode: ASDisplayNode, UniversalVideoContentNo
                 DispatchQueue.main.async {
                     guard let self, self.seekSequence == seq else { return }
                     self.isSeekInFlight = false
+                    self.didKickImmediatePlayback = false
                     if finished {
                         let sec = CMTimeGetSeconds(player.currentTime())
                         if sec.isFinite && sec >= 0.0 {

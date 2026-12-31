@@ -88,4 +88,45 @@ public enum TurboVideoRouter {
             hasSentFramesToDisplay: hasSentFramesToDisplay
         )
     }
+
+    /// Creates a hardware-accelerated scrubber `FramePreview` sharing the exact same
+    /// `TurboSparseCacheEntry` + Korea VPS pool as `TurboVideoContentNode`.
+    public static func makeFramePreviewIfEligible(
+        postbox: Postbox,
+        userLocation: MediaResourceUserLocation,
+        fileReference: FileMediaReference
+    ) -> FramePreview? {
+        let cfg = TurboVideoConfigStore.shared.current
+        guard cfg.isEnabled else {
+            return nil
+        }
+        if fileReference.media.isInstantVideo || fileReference.media.isAnimated {
+            return nil
+        }
+        guard let descriptor = TurboMediaDescriptor.from(
+            fileReference: fileReference,
+            userLocation: userLocation
+        ) else {
+            return nil
+        }
+        if descriptor.totalSize < 256 * 1024 {
+            return nil
+        }
+        let engineChoice = TurboCodecRouter.selectEngine(
+            descriptor: descriptor,
+            edgeRemuxAvailable: TurboVideoConfigStore.shared.isEdgeConfigured
+        )
+        guard engineChoice == .avPlayerHardware else {
+            return nil
+        }
+        let upstream = TurboHybridUpstream(postbox: postbox, descriptor: descriptor)
+        let entry = TurboSparseCacheManager.shared.entry(
+            mediaKey: descriptor.mediaKey,
+            totalSize: descriptor.totalSize,
+            mimeType: descriptor.mimeType,
+            upstream: upstream
+        )
+        let ext = (descriptor.fileName as NSString).pathExtension
+        return TurboFramePreview(entry: entry, fileExtension: ext)
+    }
 }

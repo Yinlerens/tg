@@ -172,10 +172,32 @@ func (s *Service) runOnce(ctx context.Context) error {
 		}
 		s.setState(client, client.API(), client.Config().ThisDC, true, true, display, "")
 		log.Printf("[telegram] connected and authorized as %s (home DC %d)", display, client.Config().ThisDC)
+		go s.prewarmDCs(ctx, client.Config().ThisDC)
 		defer s.closeDCPools()
 		<-ctx.Done()
 		return ctx.Err()
 	})
+}
+
+// prewarmDCs establishes Home DC and primary remote media DC pools right at startup
+// so the user's very first video on DC 5 or DC 4 never pays a 5-6s cold handshake penalty.
+func (s *Service) prewarmDCs(ctx context.Context, homeDC int) {
+	if homeDC > 0 {
+		if _, _, err := s.getDCAPI(ctx, homeDC); err != nil {
+			log.Printf("[telegram] prewarm home DC %d skipped: %v", homeDC, err)
+		}
+	}
+	// Stagger remote DC 4 auth export cleanly to avoid any burst
+	if homeDC != 4 {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(1500 * time.Millisecond):
+		}
+		if _, _, err := s.getDCAPI(ctx, 4); err != nil {
+			log.Printf("[telegram] prewarm DC 4 skipped: %v", err)
+		}
+	}
 }
 
 func (s *Service) setState(c *telegram.Client, api *tg.Client, homeDC int, conn, authed bool, display, errMsg string) {

@@ -15,11 +15,16 @@ public final class TurboLocalProxyServer {
     private let proxyQueue = DispatchQueue(label: "org.telegram.turboVideo.bsdProxy", qos: .userInitiated)
     private let lock = NSLock()
 
+    private struct RegisteredRoute {
+        let entry: TurboSparseCacheEntry
+        let enableLookahead: Bool
+    }
+
     private var listenFD: Int32 = -1
     private var acceptSource: DispatchSourceRead?
     private var currentPort: UInt16 = 0
     private let sessionToken: String = UUID().uuidString.replacingOccurrences(of: "-", with: "")
-    private var registeredRoutes: [String: TurboSparseCacheEntry] = [:]
+    private var registeredRoutes: [String: RegisteredRoute] = [:]
     private var activeConnections: [ObjectIdentifier: NonBlockingProxyConnection] = [:]
 
     private init() {
@@ -49,7 +54,7 @@ public final class TurboLocalProxyServer {
     }
 
     /// Synchronously guarantees 127.0.0.1 listener is bound (<0.1ms) and returns `(routeID, url)`.
-    public func registerAndBuildURL(entry: TurboSparseCacheEntry, fileExtension: String = "mp4") -> (routeID: String, url: URL)? {
+    public func registerAndBuildURL(entry: TurboSparseCacheEntry, fileExtension: String = "mp4", enableLookahead: Bool = true) -> (routeID: String, url: URL)? {
         self.ensureRunning()
         self.lock.lock()
         let port = self.currentPort
@@ -58,7 +63,7 @@ public final class TurboLocalProxyServer {
 
         let routeID = UUID().uuidString.replacingOccurrences(of: "-", with: "")
         self.lock.lock()
-        self.registeredRoutes[routeID] = entry
+        self.registeredRoutes[routeID] = RegisteredRoute(entry: entry, enableLookahead: enableLookahead)
         self.lock.unlock()
 
         let ext = fileExtension.isEmpty ? "mp4" : fileExtension
@@ -74,14 +79,15 @@ public final class TurboLocalProxyServer {
         self.lock.unlock()
     }
 
-    fileprivate func resolveEntry(path: String) -> TurboSparseCacheEntry? {
+    fileprivate func resolveRoute(path: String) -> (entry: TurboSparseCacheEntry, enableLookahead: Bool)? {
         let prefix = "/s/\(self.sessionToken)/"
         guard path.hasPrefix(prefix) else { return nil }
         let remainder = String(path.dropFirst(prefix.count))
         let routeID = remainder.components(separatedBy: ".").first ?? remainder
         self.lock.lock()
         defer { self.lock.unlock() }
-        return self.registeredRoutes[routeID]
+        guard let route = self.registeredRoutes[routeID] else { return nil }
+        return (route.entry, route.enableLookahead)
     }
 
     fileprivate func removeConnection(_ conn: NonBlockingProxyConnection) {
@@ -232,6 +238,7 @@ fileprivate final class NonBlockingProxyConnection {
     private var headerData = Data()
 
     private var entry: TurboSparseCacheEntry?
+    private var enableLookahead = true
     private var didBeginReader = false
     private var currentOffset: Int64 = 0
     private var remainingBytes: Int64 = 0
@@ -346,10 +353,11 @@ fileprivate final class NonBlockingProxyConnection {
             self.sendSimpleResponse("HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             return
         }
-        guard let entry = self.server?.resolveEntry(path: rawPath) else {
+        guard let resolved = self.server?.resolveRoute(path: rawPath) else {
             self.sendSimpleResponse("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             return
         }
+        let entry = resolved.entry
 
         var rangeHeader: String?
         for line in lines.dropFirst() {
@@ -384,6 +392,7 @@ fileprivate final class NonBlockingProxyConnection {
         }
 
         self.entry = entry
+        self.enableLookahead = resolved.enableLookahead
         entry.beginReader()
         self.didBeginReader = true
         self.currentOffset = start
@@ -452,7 +461,7 @@ fileprivate final class NonBlockingProxyConnection {
         self.isFetchingSlice = true
         let sliceLen = Int(min(self.remainingBytes, 128 * 1024))
         let offset = self.currentOffset
-        let lookahead = !self.isTinyProbe
+        let lookahead = self.enableLookahead && !self.isTinyProbe
 
         self.activeReadCancel = entry.readSlice(
             offset: offset,
