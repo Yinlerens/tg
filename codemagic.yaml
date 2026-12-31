@@ -34,15 +34,25 @@ workflows:
           xcodebuild -version
           echo "Xcode path: $(xcode-select -p)"
 
-          # third-party/td (TDLib CMake) requires gperf inside Bazel's clean PATH (/bin:/usr/bin:/usr/local/bin)
-          echo "Ensuring gperf is installed and visible in /usr/local/bin/gperf..."
+          # third-party/td (TDLib CMake) runs inside Bazel `exec env - PATH=/bin:/usr/bin:/usr/local/bin`:
+          # 1) Requires gperf in /usr/local/bin and sysctl in /usr/local/bin (macOS sysctl is in /usr/sbin)
+          # 2) CMake auto-detects Homebrew's /opt/homebrew/bin/ccache and emits bare `ccache` into Makefiles,
+          #    which then crashes with `/bin/sh: ccache: command not found` (or fails with unset HOME).
+          #    Remove ccache cleanly on this ephemeral VM so TDLib compiles directly with AppleClang.
+          echo "Ensuring gperf + sysctl in /usr/local/bin and disabling Homebrew ccache trap..."
           if ! command -v gperf >/dev/null 2>&1; then
             HOMEBREW_NO_AUTO_UPDATE=1 brew install gperf
           fi
           GPERF_BIN="$(command -v gperf)"
           sudo mkdir -p /usr/local/bin
           sudo ln -sf "$GPERF_BIN" /usr/local/bin/gperf
+          sudo ln -sf /usr/sbin/sysctl /usr/local/bin/sysctl
+          if command -v ccache >/dev/null 2>&1 || [ -e /opt/homebrew/bin/ccache ]; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew uninstall --force --ignore-dependencies ccache || true
+            sudo rm -f /opt/homebrew/bin/ccache /usr/local/bin/ccache || true
+          fi
           /usr/local/bin/gperf --version | head -n 1
+          /usr/local/bin/sysctl -n hw.ncpu
 
           # Xcode 26+/27+ splits MetalToolchain into a downloadable cryptex (plus Telegram TartBuild race workaround)
           echo "Ensuring Xcode Metal Toolchain is installed and mounted..."
